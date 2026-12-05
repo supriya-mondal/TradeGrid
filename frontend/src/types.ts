@@ -22,7 +22,7 @@ export type ChaserStatus =
   | 'FILLED'
   | 'FAILED_STUCK'
   | 'CANCELLED';
-export type ChaserProfile = 'SHORT_EXIT' | 'LONG_EXIT';
+export type ChaserProfile = 'SHORT_EXIT' | 'LONG_EXIT' | 'ENTRY_BUY' | 'ENTRY_SELL';
 export type LongStartMode = 'BEST_BID' | 'MID_PRICE';
 
 export interface ChaserTaskSnapshot {
@@ -207,11 +207,23 @@ export interface ManagedPosition {
   liveRealPrice: number | null;
   realPnl: number | null;
   realizedPnl: number;
+  buyQty: number;
+  sellQty: number;
+  buyAvg: number;
+  sellAvg: number;
   thinBook: boolean;
   illiquid: boolean;
   stale: boolean;
   indeterminateAsk: boolean;
   lastTickAt: string | null;
+}
+
+export interface InstrumentQuote {
+  tradingSymbol: string;
+  bestBid: number | null;
+  bestAsk: number | null;
+  ltp: number | null;
+  source: string;
 }
 
 export interface FeedHealthStatus {

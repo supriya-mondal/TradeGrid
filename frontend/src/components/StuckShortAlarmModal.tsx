@@ -3,9 +3,10 @@ import type { SafeExitRunSnapshot } from '../types';
 
 interface StuckShortAlarmModalProps {
   run: SafeExitRunSnapshot | null;
+  onAggressiveFill: () => Promise<void>;
 }
 
-export function StuckShortAlarmModal({ run }: StuckShortAlarmModalProps) {
+export function StuckShortAlarmModal({ run, onAggressiveFill }: StuckShortAlarmModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [acknowledgedRunId, setAcknowledgedRunId] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
@@ -79,6 +80,11 @@ export function StuckShortAlarmModal({ run }: StuckShortAlarmModalProps) {
     }
   };
 
+  const handleAggressiveFill = async () => {
+    handleAcknowledge();
+    await onAggressiveFill();
+  };
+
   return (
     <dialog
       ref={dialogRef}
@@ -123,6 +129,9 @@ export function StuckShortAlarmModal({ run }: StuckShortAlarmModalProps) {
       <div className="kite-dialog-footer">
         <button type="button" className="btn" onClick={() => setMuted((m) => !m)}>
           {muted ? 'Unmute Alarm' : 'Mute Alarm'}
+        </button>
+        <button type="button" className="btn btn-orange" onClick={handleAggressiveFill}>
+          Aggressive Fill (Safety Cap)
         </button>
         <button type="button" className="btn btn-danger" onClick={handleAcknowledge} autoFocus>
           Acknowledge &amp; Inspect

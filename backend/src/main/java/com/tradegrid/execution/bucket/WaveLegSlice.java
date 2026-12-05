@@ -32,6 +32,26 @@ public record WaveLegSlice(
             int newRetryCount,
             String newMessage
     ) {
+        return withUpdatedAndPrice(
+                newFilledQty,
+                limitPrice,
+                newOrderId,
+                newChaserId,
+                newStatus,
+                newRetryCount,
+                newMessage
+        );
+    }
+
+    public WaveLegSlice withUpdatedAndPrice(
+            int newFilledQty,
+            BigDecimal newLimitPrice,
+            String newOrderId,
+            String newChaserId,
+            WaveLegStatus newStatus,
+            int newRetryCount,
+            String newMessage
+    ) {
         return new WaveLegSlice(
                 waveLegId,
                 legId,
@@ -42,7 +62,7 @@ public record WaveLegSlice(
                 lots,
                 quantity,
                 newFilledQty,
-                limitPrice,
+                newLimitPrice,
                 useChaser,
                 newOrderId,
                 newChaserId,

@@ -119,6 +119,11 @@ public class RealMtmEngine {
         dirty.set(true);
     }
 
+    public void clearDepthCache() {
+        latestDepth.clear();
+        dirty.set(true);
+    }
+
     public MtmSnapshot evaluateSnapshot() {
         Instant now = clock.instant();
         List<ManagedPosition> managedPositions = new ArrayList<>();
@@ -136,6 +141,13 @@ public class RealMtmEngine {
             int lotSize = Math.max(1, inst.lotSize());
             BigDecimal realized = pos.realizedPnl() != null
                     ? pos.realizedPnl().setScale(2, RoundingMode.HALF_UP)
+                    : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+
+            BigDecimal buyAvg = pos.buyAvg() != null
+                    ? pos.buyAvg().setScale(2, RoundingMode.HALF_UP)
+                    : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+            BigDecimal sellAvg = pos.sellAvg() != null
+                    ? pos.sellAvg().setScale(2, RoundingMode.HALF_UP)
                     : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
 
             if (pos.netQty() == 0) {
@@ -156,6 +168,10 @@ public class RealMtmEngine {
                         null,
                         null,
                         realized,
+                        pos.buyQty(),
+                        pos.sellQty(),
+                        buyAvg,
+                        sellAvg,
                         false,
                         false,
                         false,
@@ -200,6 +216,10 @@ public class RealMtmEngine {
                     sweep.sweepPrice() != null ? sweep.sweepPrice().setScale(2, RoundingMode.HALF_UP) : null,
                     sweep.realPnl(),
                     realized,
+                    pos.buyQty(),
+                    pos.sellQty(),
+                    buyAvg,
+                    sellAvg,
                     sweep.thinBook(),
                     sweep.illiquid(),
                     stale,

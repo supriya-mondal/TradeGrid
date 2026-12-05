@@ -117,6 +117,7 @@ public class PaperController {
     @DeleteMapping("/positions")
     public Map<String, Object> clearPositions() {
         paperBrokerAdapter.clearPositions();
+        realMtmEngine.clearDepthCache();
         realMtmEngine.refreshPositions();
         auditService.log(AuditSeverity.INFO, "PAPER_SEED", "Cleared all paper positions");
         return Map.of("cleared", true);
@@ -128,9 +129,18 @@ public class PaperController {
         bucketOrchestrator.clearFinishedBuckets();
         exclusionRepository.deleteAll();
         exclusionService.loadFromPersistence();
+        realMtmEngine.clearDepthCache();
         realMtmEngine.refreshPositions();
         auditService.log(AuditSeverity.INFO, "PAPER_HISTORY", "Cleared all temporary paper trade history");
         return Map.of("cleared", true);
+    }
+
+    @GetMapping("/state")
+    public Map<String, Object> state() {
+        return Map.of(
+                "scenario", paperBrokerAdapter.getGlobalScenario(),
+                "forceRejectSymbols", List.copyOf(paperBrokerAdapter.getForceRejectSymbols())
+        );
     }
 
     @PostMapping("/scenario")

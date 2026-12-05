@@ -14,6 +14,7 @@ interface TopBarProps {
   onTriggerSafeExit: () => void;
   onOpenChaserSettings: () => void;
   onToggleTheme: () => void;
+  onOpenPaperSim: () => void;
   onOpenKiteAuth: () => void;
   onSwitchMode: (mode: 'PAPER' | 'LIVE') => void;
 }
@@ -31,6 +32,7 @@ export function TopBar({
   onTriggerSafeExit,
   onOpenChaserSettings,
   onToggleTheme,
+  onOpenPaperSim,
   onOpenKiteAuth,
   onSwitchMode,
 }: TopBarProps) {
@@ -145,8 +147,14 @@ export function TopBar({
             </button>
           )}
 
+          {mode === 'PAPER' && (
+            <button type="button" className="btn" onClick={onOpenPaperSim}>
+              Paper Sim
+            </button>
+          )}
+
           {kiteConnected ? (
-            <button type="button" className="btn btn-green" disabled>
+            <button type="button" className="btn btn-green" onClick={onOpenKiteAuth}>
               Broker Connected
             </button>
           ) : (

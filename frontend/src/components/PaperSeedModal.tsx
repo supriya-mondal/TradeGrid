@@ -23,6 +23,7 @@ export function PaperSeedModal({ open, onClose, onUpdated }: PaperSeedModalProps
   const [isShort, setIsShort] = useState(true);
   const [avgPrice, setAvgPrice] = useState('125.00');
   const [activeScenario, setActiveScenario] = useState<PaperScenario>('NORMAL');
+  const [forceRejectSymbols, setForceRejectSymbols] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -37,6 +38,13 @@ export function PaperSeedModal({ open, onClose, onUpdated }: PaperSeedModalProps
           if (list.length > 0 && !list.some((u) => u.underlying === underlying)) {
             setUnderlying(list[0].underlying);
           }
+        })
+        .catch(() => {});
+      fetch('/api/v1/paper/state')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((st: { scenario?: PaperScenario; forceRejectSymbols?: string[] } | null) => {
+          if (st?.scenario) setActiveScenario(st.scenario);
+          if (Array.isArray(st?.forceRejectSymbols)) setForceRejectSymbols(st.forceRejectSymbols);
         })
         .catch(() => {});
     } else if (!open && dialog.open) {
@@ -134,6 +142,21 @@ export function PaperSeedModal({ open, onClose, onUpdated }: PaperSeedModalProps
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ scenario }),
     });
+    onUpdated();
+  };
+
+  const isSymbolRejected = forceRejectSymbols.includes(symbol);
+
+  const toggleSimulateReject = async () => {
+    const nextReject = !isSymbolRejected;
+    await fetch('/api/v1/paper/simulate-reject', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tradingSymbol: symbol, reject: nextReject }),
+    });
+    setForceRejectSymbols((prev) =>
+      nextReject ? Array.from(new Set([...prev, symbol])) : prev.filter((s) => s !== symbol),
+    );
     onUpdated();
   };
 
@@ -254,6 +277,19 @@ export function PaperSeedModal({ open, onClose, onUpdated }: PaperSeedModalProps
               </button>
             ))}
           </div>
+        </div>
+
+        <div>
+          <div className="summary-label" style={{ marginBottom: 6 }}>
+            Fault Injection ({symbol})
+          </div>
+          <button
+            type="button"
+            className={`btn ${isSymbolRejected ? 'btn-danger' : ''}`}
+            onClick={toggleSimulateReject}
+          >
+            {isSymbolRejected ? `Simulate Reject: ON (${symbol})` : `Simulate Reject: OFF (${symbol})`}
+          </button>
         </div>
       </div>
 

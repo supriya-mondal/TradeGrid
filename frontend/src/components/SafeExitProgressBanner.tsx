@@ -102,14 +102,22 @@ export function SafeExitProgressBanner({ run, onAggressiveFill }: SafeExitProgre
               chaser.status === 'FILLED' ||
               chaser.status === 'FAILED_STUCK' ||
               chaser.status === 'CANCELLED';
-            const canAggressive = chaser.profile === 'LONG_EXIT' && !isTerminal;
+            const canAggressive =
+              !isTerminal && (chaser.profile === 'LONG_EXIT' || chaser.profile === 'SHORT_EXIT');
+            const isBuyProfile = chaser.profile === 'SHORT_EXIT' || chaser.profile === 'ENTRY_BUY';
+            const profileLabel =
+              chaser.profile === 'SHORT_EXIT'
+                ? 'SHORT BUY'
+                : chaser.profile === 'LONG_EXIT'
+                  ? 'LONG SELL'
+                  : chaser.profile;
 
             return (
               <div key={chaser.chaserId} className="chaser-row">
                 <div className="chaser-main">
                   <span className="chaser-symbol">{chaser.tradingSymbol}</span>
-                  <span className={`product-tag ${chaser.profile === 'SHORT_EXIT' ? 'MIS' : 'NRML'}`}>
-                    {chaser.profile === 'SHORT_EXIT' ? 'SHORT BUY' : 'LONG SELL'}
+                  <span className={`product-tag ${isBuyProfile ? 'MIS' : 'NRML'}`}>
+                    {profileLabel}
                   </span>
                   <span className="num">
                     {chaser.filledQty}/{chaser.targetQty} qty

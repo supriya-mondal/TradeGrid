@@ -708,7 +708,7 @@ public class EntryBucketOrchestrator {
             int priorFilled,
             BrokerAdapter broker
     ) {
-        ChaserProfile profile = slice.side() == OrderSide.BUY ? ChaserProfile.SHORT_EXIT : ChaserProfile.LONG_EXIT;
+        ChaserProfile profile = slice.side() == OrderSide.BUY ? ChaserProfile.ENTRY_BUY : ChaserProfile.ENTRY_SELL;
         ChaserTask task = chaserService.createTask(
                 runtime.bucketId,
                 inst,
@@ -726,17 +726,21 @@ public class EntryBucketOrchestrator {
 
         ChaserTaskSnapshot result = chaserService.runToCompletion(task, () -> {
             ChaserTaskSnapshot s = task.snapshot();
-            updateSlice(runtime, waveIdx, slice.withUpdated(
-                    priorFilled + s.filledQty(), s.currentOrderId(), s.chaserId(), WaveLegStatus.CHASING,
+            java.math.BigDecimal livePrice = s.currentLimitPrice() != null ? s.currentLimitPrice() : slice.limitPrice();
+            updateSlice(runtime, waveIdx, slice.withUpdatedAndPrice(
+                    priorFilled + s.filledQty(), livePrice, s.currentOrderId(), s.chaserId(), WaveLegStatus.CHASING,
                     slice.retryCount(), s.message()
             ));
         });
 
         int totalFilled = priorFilled + result.filledQty();
         if (result.status() == ChaserStatus.FILLED) {
-            updateSlice(runtime, waveIdx, slice.withUpdated(
-                    slice.quantity(), result.currentOrderId(), result.chaserId(), WaveLegStatus.FILLED,
-                    slice.retryCount(), "Chased & Filled " + slice.quantity()
+            java.math.BigDecimal effectivePrice = result.currentLimitPrice() != null
+                    ? result.currentLimitPrice()
+                    : slice.limitPrice();
+            updateSlice(runtime, waveIdx, slice.withUpdatedAndPrice(
+                    slice.quantity(), effectivePrice, result.currentOrderId(), result.chaserId(), WaveLegStatus.FILLED,
+                    slice.retryCount(), "Chased & Filled " + slice.quantity() + " @ ₹" + effectivePrice
             ));
             return true;
         }

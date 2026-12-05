@@ -1,11 +1,17 @@
 package com.tradegrid.api;
 
+import com.tradegrid.broker.BrokerRouter;
 import com.tradegrid.broker.DefaultInstrumentCatalog;
 import com.tradegrid.broker.kite.KiteBrokerAdapter;
+import com.tradegrid.broker.paper.PaperBrokerAdapter;
 import com.tradegrid.config.TradeGridConstants;
 import com.tradegrid.config.TradeGridProperties;
+import com.tradegrid.domain.DepthLevel;
+import com.tradegrid.domain.ExecutionMode;
 import com.tradegrid.domain.Instrument;
 import com.tradegrid.domain.OptionType;
+import com.tradegrid.domain.OrderBookSnapshot;
+import com.tradegrid.mtm.RealMtmEngine;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -19,6 +25,7 @@ import java.time.ZoneId;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 
 @RestController
 @RequestMapping("/api/v1/instruments")
@@ -44,20 +51,38 @@ public class InstrumentController {
     ) {
     }
 
+    public record InstrumentQuoteItem(
+            String tradingSymbol,
+            BigDecimal bestBid,
+            BigDecimal bestAsk,
+            BigDecimal ltp,
+            String source
+    ) {
+    }
+
     private final DefaultInstrumentCatalog catalog;
     private final TradeGridProperties properties;
     private final KiteBrokerAdapter kiteBrokerAdapter;
+    private final RealMtmEngine realMtmEngine;
+    private final BrokerRouter brokerRouter;
+    private final PaperBrokerAdapter paperBrokerAdapter;
     private final Clock clock;
 
     public InstrumentController(
             DefaultInstrumentCatalog catalog,
             TradeGridProperties properties,
             KiteBrokerAdapter kiteBrokerAdapter,
+            RealMtmEngine realMtmEngine,
+            BrokerRouter brokerRouter,
+            PaperBrokerAdapter paperBrokerAdapter,
             Clock clock
     ) {
         this.catalog = catalog;
         this.properties = properties;
         this.kiteBrokerAdapter = kiteBrokerAdapter;
+        this.realMtmEngine = realMtmEngine;
+        this.brokerRouter = brokerRouter;
+        this.paperBrokerAdapter = paperBrokerAdapter;
         this.clock = clock;
     }
 
@@ -130,6 +155,44 @@ public class InstrumentController {
                 availableExpiries,
                 filtered
         );
+    }
+
+    @GetMapping("/quotes")
+    public List<InstrumentQuoteItem> quotes(@RequestParam List<String> symbols) {
+        if (symbols == null || symbols.isEmpty()) {
+            return List.of();
+        }
+        String mode = brokerRouter.getMode().name();
+        return symbols.stream()
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .distinct()
+                .map(sym -> catalog.findBySymbol(sym).map(inst -> {
+                    OrderBookSnapshot depth = realMtmEngine.getLatestDepth(inst.token()).orElse(null);
+                    if (depth == null && brokerRouter.getMode() == ExecutionMode.PAPER) {
+                        depth = paperBrokerAdapter.getOrInitQuote(inst);
+                    }
+                    BigDecimal bestBid = firstValidPrice(depth != null ? depth.bids() : null);
+                    BigDecimal bestAsk = firstValidPrice(depth != null ? depth.asks() : null);
+                    BigDecimal ltp = depth != null ? depth.ltp() : null;
+                    return new InstrumentQuoteItem(inst.tradingSymbol(), bestBid, bestAsk, ltp, mode);
+                }).orElse(null))
+                .filter(Objects::nonNull)
+                .toList();
+    }
+
+    private static BigDecimal firstValidPrice(List<DepthLevel> levels) {
+        if (levels == null) {
+            return null;
+        }
+        for (DepthLevel level : levels) {
+            if (level != null && level.quantity() > 0 && level.price() != null
+                    && level.price().compareTo(BigDecimal.ZERO) > 0) {
+                return level.price();
+            }
+        }
+        return null;
     }
 
     private List<LocalDate> availableExpiriesFor(String underlying, LocalDate today) {

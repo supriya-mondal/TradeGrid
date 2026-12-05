@@ -93,8 +93,14 @@ public class PaperBrokerAdapter implements BrokerAdapter {
                 .map(row -> {
                     Instrument inst = catalog.findBySymbol(row.tradingSymbol())
                             .orElseThrow(() -> new IllegalStateException("Unknown instrument: " + row.tradingSymbol()));
-                    int buyQty = row.netQty() > 0 ? row.netQty() : 0;
-                    int sellQty = row.netQty() < 0 ? Math.abs(row.netQty()) : 0;
+                    int buyQty = row.buyQty() > 0 || row.sellQty() > 0 ? row.buyQty() : (row.netQty() > 0 ? row.netQty() : 0);
+                    int sellQty = row.buyQty() > 0 || row.sellQty() > 0 ? row.sellQty() : (row.netQty() < 0 ? Math.abs(row.netQty()) : 0);
+                    BigDecimal buyAvg = row.buyAvg() != null && row.buyAvg().compareTo(BigDecimal.ZERO) > 0
+                            ? row.buyAvg()
+                            : (buyQty > 0 ? row.averagePrice() : BigDecimal.ZERO);
+                    BigDecimal sellAvg = row.sellAvg() != null && row.sellAvg().compareTo(BigDecimal.ZERO) > 0
+                            ? row.sellAvg()
+                            : (sellQty > 0 ? row.averagePrice() : BigDecimal.ZERO);
                     return new BrokerPosition(
                             row.tradingSymbol(),
                             row.exchange(),
@@ -105,6 +111,8 @@ public class PaperBrokerAdapter implements BrokerAdapter {
                             row.realizedPnl(),
                             buyQty,
                             sellQty,
+                            buyAvg,
+                            sellAvg,
                             inst
                     );
                 })
@@ -223,6 +231,10 @@ public class PaperBrokerAdapter implements BrokerAdapter {
         Instrument inst = catalog.findBySymbol(tradingSymbol)
                 .orElseThrow(() -> new IllegalArgumentException("Unsupported instrument: " + tradingSymbol));
         int netQty = lots * inst.lotSize() * (isShort ? -1 : 1);
+        int buyQty = isShort ? 0 : Math.abs(netQty);
+        int sellQty = isShort ? Math.abs(netQty) : 0;
+        BigDecimal buyAvg = isShort ? BigDecimal.ZERO : averagePrice;
+        BigDecimal sellAvg = isShort ? averagePrice : BigDecimal.ZERO;
         positionRepository.upsert(new PaperPositionRepository.PaperPositionRow(
                 inst.tradingSymbol(),
                 inst.exchange().name(),
@@ -231,10 +243,20 @@ public class PaperBrokerAdapter implements BrokerAdapter {
                 netQty,
                 averagePrice,
                 realizedPnl != null ? realizedPnl : BigDecimal.ZERO,
+                buyQty,
+                sellQty,
+                buyAvg,
+                sellAvg,
                 clock.instant()
         ));
         syntheticGenerator.setAnchorPrice(inst.token(), averagePrice);
         subscribedTokens.add(inst.token());
+        if (lots > 0) {
+            PaperScenario scenario = symbolScenarios.getOrDefault(inst.tradingSymbol(), globalScenario);
+            if (scenario != PaperScenario.STALE_FEED) {
+                publishDepth(syntheticGenerator.peekSnapshot(inst, scenario, clock.instant()));
+            }
+        }
     }
 
     public void seedRawOrder(BrokerOrder order) {
@@ -263,6 +285,30 @@ public class PaperBrokerAdapter implements BrokerAdapter {
         forceRejectSymbols.clear();
         fillOnCancelSymbols.clear();
         subscribedTokens.clear();
+        latestDepthByToken.clear();
+        symbolScenarios.clear();
+        globalScenario = PaperScenario.NORMAL;
+        syntheticGenerator.clearAnchors();
+    }
+
+    public OrderBookSnapshot getOrInitQuote(Instrument inst) {
+        if (inst == null) {
+            return null;
+        }
+        OrderBookSnapshot cached = latestDepthByToken.get(inst.token());
+        if (cached != null) {
+            return cached;
+        }
+        PaperScenario scenario = symbolScenarios.getOrDefault(inst.tradingSymbol(), globalScenario);
+        return syntheticGenerator.peekSnapshot(inst, scenario, clock.instant());
+    }
+
+    public PaperScenario getGlobalScenario() {
+        return globalScenario;
+    }
+
+    public Set<String> getForceRejectSymbols() {
+        return Set.copyOf(forceRejectSymbols);
     }
 
     public void setScenario(String symbol, PaperScenario scenario) {
@@ -323,10 +369,15 @@ public class PaperBrokerAdapter implements BrokerAdapter {
         if (instOpt.isEmpty()) {
             return;
         }
-        OrderBookSnapshot depth = latestDepthByToken.get(instOpt.get().token());
+        Instrument inst = instOpt.get();
+        OrderBookSnapshot depth = latestDepthByToken.get(inst.token());
         if (depth == null) {
-            executeFill(order, order.price());
-            return;
+            PaperScenario scenario = symbolScenarios.getOrDefault(inst.tradingSymbol(), globalScenario);
+            if (scenario == PaperScenario.STALE_FEED) {
+                return;
+            }
+            depth = syntheticGenerator.peekSnapshot(inst, scenario, clock.instant());
+            latestDepthByToken.put(inst.token(), depth);
         }
         if (order.side() == OrderSide.BUY) {
             BigDecimal bestAsk = firstValidPrice(depth.asks());
@@ -362,15 +413,45 @@ public class PaperBrokerAdapter implements BrokerAdapter {
 
         if (existingOpt.isPresent()) {
             PaperPositionRepository.PaperPositionRow pos = existingOpt.get();
-            int newNetQty = pos.netQty() + signedDelta;
+            int oldNet = pos.netQty();
+            int newNetQty = oldNet + signedDelta;
             BigDecimal realized = pos.realizedPnl();
 
-            if ((pos.netQty() < 0 && signedDelta > 0) || (pos.netQty() > 0 && signedDelta < 0)) {
-                int closedQty = Math.min(Math.abs(pos.netQty()), Math.abs(signedDelta));
-                BigDecimal tradePnl = pos.netQty() < 0
+            if ((oldNet < 0 && signedDelta > 0) || (oldNet > 0 && signedDelta < 0)) {
+                int closedQty = Math.min(Math.abs(oldNet), Math.abs(signedDelta));
+                BigDecimal tradePnl = oldNet < 0
                         ? pos.averagePrice().subtract(fillPrice).multiply(BigDecimal.valueOf(closedQty))
                         : fillPrice.subtract(pos.averagePrice()).multiply(BigDecimal.valueOf(closedQty));
                 realized = realized.add(tradePnl).setScale(2, RoundingMode.HALF_UP);
+            }
+
+            BigDecimal newAvg;
+            if (oldNet == 0 || (oldNet > 0 && newNetQty < 0) || (oldNet < 0 && newNetQty > 0)) {
+                newAvg = fillPrice.setScale(2, RoundingMode.HALF_UP);
+            } else if ((oldNet > 0 && signedDelta > 0) || (oldNet < 0 && signedDelta < 0)) {
+                int oldAbs = Math.abs(oldNet);
+                int addAbs = Math.abs(signedDelta);
+                BigDecimal totalCost = pos.averagePrice().multiply(BigDecimal.valueOf(oldAbs))
+                        .add(fillPrice.multiply(BigDecimal.valueOf(addAbs)));
+                newAvg = totalCost.divide(BigDecimal.valueOf(oldAbs + addAbs), 2, RoundingMode.HALF_UP);
+            } else {
+                newAvg = pos.averagePrice();
+            }
+
+            int buyQty = pos.buyQty();
+            BigDecimal buyAvg = pos.buyAvg() != null ? pos.buyAvg() : BigDecimal.ZERO;
+            int sellQty = pos.sellQty();
+            BigDecimal sellAvg = pos.sellAvg() != null ? pos.sellAvg() : BigDecimal.ZERO;
+            if (order.side() == OrderSide.BUY) {
+                BigDecimal totalBuyCost = buyAvg.multiply(BigDecimal.valueOf(buyQty))
+                        .add(fillPrice.multiply(BigDecimal.valueOf(remaining)));
+                buyQty += remaining;
+                buyAvg = totalBuyCost.divide(BigDecimal.valueOf(buyQty), 2, RoundingMode.HALF_UP);
+            } else {
+                BigDecimal totalSellCost = sellAvg.multiply(BigDecimal.valueOf(sellQty))
+                        .add(fillPrice.multiply(BigDecimal.valueOf(remaining)));
+                sellQty += remaining;
+                sellAvg = totalSellCost.divide(BigDecimal.valueOf(sellQty), 2, RoundingMode.HALF_UP);
             }
 
             positionRepository.upsert(new PaperPositionRepository.PaperPositionRow(
@@ -379,25 +460,47 @@ public class PaperBrokerAdapter implements BrokerAdapter {
                     pos.product(),
                     pos.instrumentToken(),
                     newNetQty,
-                    pos.averagePrice(),
+                    newAvg,
                     realized,
+                    buyQty,
+                    sellQty,
+                    buyAvg,
+                    sellAvg,
                     clock.instant()
             ));
         } else {
             Instrument inst = catalog.findBySymbol(order.tradingSymbol()).orElseThrow();
+            int buyQty = order.side() == OrderSide.BUY ? remaining : 0;
+            int sellQty = order.side() == OrderSide.SELL ? remaining : 0;
+            BigDecimal buyAvg = order.side() == OrderSide.BUY ? fillPrice.setScale(2, RoundingMode.HALF_UP) : BigDecimal.ZERO;
+            BigDecimal sellAvg = order.side() == OrderSide.SELL ? fillPrice.setScale(2, RoundingMode.HALF_UP) : BigDecimal.ZERO;
             positionRepository.upsert(new PaperPositionRepository.PaperPositionRow(
                     order.tradingSymbol(),
                     order.exchange().name(),
                     order.product().name(),
                     inst.token(),
                     signedDelta,
-                    fillPrice,
+                    fillPrice.setScale(2, RoundingMode.HALF_UP),
                     BigDecimal.ZERO,
+                    buyQty,
+                    sellQty,
+                    buyAvg,
+                    sellAvg,
                     clock.instant()
             ));
         }
-        catalog.findBySymbol(order.tradingSymbol())
-                .ifPresent(inst -> subscribeDepth(Set.of(inst.token())));
+        catalog.findBySymbol(order.tradingSymbol()).ifPresent(inst -> {
+            if (!syntheticGenerator.hasAnchor(inst.token())) {
+                syntheticGenerator.setAnchorPrice(inst.token(), fillPrice);
+            }
+            subscribeDepth(Set.of(inst.token()));
+            if (latestDepthByToken.get(inst.token()) == null) {
+                PaperScenario scenario = symbolScenarios.getOrDefault(inst.tradingSymbol(), globalScenario);
+                if (scenario != PaperScenario.STALE_FEED) {
+                    publishDepth(syntheticGenerator.peekSnapshot(inst, scenario, clock.instant()));
+                }
+            }
+        });
     }
 
     private static BigDecimal firstValidPrice(List<DepthLevel> levels) {

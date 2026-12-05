@@ -131,6 +131,7 @@ class LegInChaseTest {
         EntryBucketSnapshot completed = orchestrator.findBucket(initial.bucketId()).orElseThrow();
         assertThat(completed.waves().get(0).status()).isEqualTo(WaveStatus.COMPLETED);
         assertThat(completed.waves().get(0).legs().get(1).chaserId()).isNotBlank();
+        assertThat(completed.waves().get(0).legs().get(1).limitPrice()).isEqualByComparingTo("118.00");
         assertThat(completed.waves().get(1).status()).isEqualTo(WaveStatus.COMPLETED);
     }
 

@@ -125,7 +125,8 @@ public class ChaserTask {
             this.status = ChaserStatus.FILLED;
             this.message = "Filled " + targetQty + " @ ₹" + currentLimitPrice;
             persistOrder(OrderStatus.COMPLETE.name());
-            log(AuditSeverity.INFO, "CHASER", instrument.tradingSymbol() + " " + profile + " FILLED " + targetQty + " qty");
+            log(AuditSeverity.INFO, "CHASER",
+                    instrument.tradingSymbol() + " " + profile + " FILLED " + targetQty + " qty @ ₹" + currentLimitPrice);
             return;
         }
 
@@ -143,7 +144,7 @@ public class ChaserTask {
             return;
         }
 
-        if (profile == ChaserProfile.SHORT_EXIT) {
+        if (profile.isBuySide()) {
             stepShortChaser(depth, now, totalFilled);
         } else {
             stepLongChaser(depth, now, totalFilled);
@@ -151,6 +152,21 @@ public class ChaserTask {
     }
 
     private void stepShortChaser(OrderBookSnapshot depth, Instant now, int totalFilled) {
+        if (aggressiveOverrideRequested) {
+            this.aggressiveOverrideRequested = false;
+            BigDecimal bestAsk = priceCalculator.extractBestAsk(depth);
+            BigDecimal capPrice = priceCalculator.computeShortSafetyCap(
+                    bestAsk != null ? bestAsk : currentLimitPrice,
+                    config,
+                    instrument.upperCircuit()
+            );
+            modifyWorkingOrder(capPrice, totalFilled, now);
+            this.status = ChaserStatus.ESCALATED_SAFETY_CAP;
+            this.message = "Aggressive Safety Cap override @ ₹" + capPrice;
+            log(AuditSeverity.WARN, "CHASER", instrument.tradingSymbol() + " aggressive Safety Cap override @ ₹" + capPrice);
+            return;
+        }
+
         long elapsedMs = Duration.between(startedAt, now).toMillis();
         long sinceRepriceMs = Duration.between(lastRepriceAt, now).toMillis();
 
@@ -261,11 +277,11 @@ public class ChaserTask {
     }
 
     private void placeFreshOrder(int qty, OrderBookSnapshot depth, Instant now) {
-        OrderSide side = profile == ChaserProfile.SHORT_EXIT ? OrderSide.BUY : OrderSide.SELL;
+        OrderSide side = profile.isBuySide() ? OrderSide.BUY : OrderSide.SELL;
         BigDecimal initialPrice;
         ChaserStatus nextStatus = ChaserStatus.CHASING;
 
-        if (profile == ChaserProfile.SHORT_EXIT) {
+        if (profile.isBuySide()) {
             if (exitMode == ExitMode.EMERGENCY) {
                 BigDecimal bestAsk = priceCalculator.extractBestAsk(depth);
                 initialPrice = priceCalculator.computeShortSafetyCap(
@@ -333,7 +349,7 @@ public class ChaserTask {
         if (repository == null || currentOrderId == null) {
             return;
         }
-        OrderSide side = profile == ChaserProfile.SHORT_EXIT ? OrderSide.BUY : OrderSide.SELL;
+        OrderSide side = profile.isBuySide() ? OrderSide.BUY : OrderSide.SELL;
         repository.upsertExecutionOrder(new SafeExitRepository.ExecutionOrderRow(
                 currentOrderId,
                 runId,

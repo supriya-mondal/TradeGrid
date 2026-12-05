@@ -57,9 +57,17 @@ public class SqliteSchemaInitializer {
                     net_qty INTEGER NOT NULL,
                     average_price TEXT NOT NULL,
                     realized_pnl TEXT NOT NULL,
+                    buy_qty INTEGER NOT NULL DEFAULT 0,
+                    sell_qty INTEGER NOT NULL DEFAULT 0,
+                    buy_avg TEXT NOT NULL DEFAULT '0',
+                    sell_avg TEXT NOT NULL DEFAULT '0',
                     updated_at TEXT NOT NULL
                 )
                 """);
+        addColumnIfMissing("paper_positions", "buy_qty INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("paper_positions", "sell_qty INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("paper_positions", "buy_avg TEXT NOT NULL DEFAULT '0'");
+        addColumnIfMissing("paper_positions", "sell_avg TEXT NOT NULL DEFAULT '0'");
 
         jdbcTemplate.execute("""
                 CREATE TABLE IF NOT EXISTS paper_orders (
@@ -194,6 +202,14 @@ public class SqliteSchemaInitializer {
                     created_at TEXT NOT NULL
                 )
                 """);
+    }
+
+    private void addColumnIfMissing(String table, String columnDef) {
+        try {
+            jdbcTemplate.execute("ALTER TABLE " + table + " ADD COLUMN " + columnDef);
+        } catch (Exception ignored) {
+            // SQLite throws duplicate column name when column already exists
+        }
     }
 
     private void ensureDataDirectory() {

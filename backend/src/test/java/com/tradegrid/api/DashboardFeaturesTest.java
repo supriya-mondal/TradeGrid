@@ -115,6 +115,29 @@ class DashboardFeaturesTest {
         );
         assertThat(clearResp.statusCode()).isEqualTo(200);
         assertThat(auditService.recent(50)).isEmpty();
+
+        // Verify GET /api/v1/instruments/quotes and GET /api/v1/paper/state
+        HttpResponse<String> quotesResp = http.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:" + port + "/api/v1/instruments/quotes?symbols=NIFTY27000CE,NIFTY26000CE"))
+                        .GET()
+                        .build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(quotesResp.statusCode()).isEqualTo(200);
+        JsonNode quotesArr = objectMapper.readTree(quotesResp.body());
+        assertThat(quotesArr.size()).isEqualTo(2);
+        assertThat(quotesArr.get(0).path("ltp").asDouble()).isGreaterThan(0.0);
+
+        HttpResponse<String> paperStateResp = http.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:" + port + "/api/v1/paper/state"))
+                        .GET()
+                        .build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(paperStateResp.statusCode()).isEqualTo(200);
+        assertThat(objectMapper.readTree(paperStateResp.body()).path("scenario").asText()).isEqualTo("NORMAL");
     }
 
     @Test
@@ -123,7 +146,7 @@ class DashboardFeaturesTest {
         CreateBucketRequest req = new CreateBucketRequest(
                 true,
                 BucketBarrierMode.BUCKET_BARRIER,
-                List.of(new BucketLegRequest("NIFTY27000CE", ProductType.NRML, OrderSide.BUY, 1, new BigDecimal("42.00"), false))
+                List.of(new BucketLegRequest("NIFTY27000CE", ProductType.NRML, OrderSide.BUY, 1, new BigDecimal("43.00"), false))
         );
         HttpResponse<String> createResp = http.send(
                 HttpRequest.newBuilder()

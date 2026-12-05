@@ -18,8 +18,37 @@ public class PaperPositionRepository {
             int netQty,
             BigDecimal averagePrice,
             BigDecimal realizedPnl,
+            int buyQty,
+            int sellQty,
+            BigDecimal buyAvg,
+            BigDecimal sellAvg,
             Instant updatedAt
     ) {
+        public PaperPositionRow(
+                String tradingSymbol,
+                String exchange,
+                String product,
+                long instrumentToken,
+                int netQty,
+                BigDecimal averagePrice,
+                BigDecimal realizedPnl,
+                Instant updatedAt
+        ) {
+            this(
+                    tradingSymbol,
+                    exchange,
+                    product,
+                    instrumentToken,
+                    netQty,
+                    averagePrice,
+                    realizedPnl,
+                    netQty > 0 ? netQty : 0,
+                    netQty < 0 ? Math.abs(netQty) : 0,
+                    netQty > 0 ? averagePrice : BigDecimal.ZERO,
+                    netQty < 0 ? averagePrice : BigDecimal.ZERO,
+                    updatedAt
+            );
+        }
     }
 
     private final JdbcTemplate jdbcTemplate;
@@ -30,7 +59,7 @@ public class PaperPositionRepository {
 
     public List<PaperPositionRow> findAll() {
         return jdbcTemplate.query(
-                "SELECT trading_symbol, exchange, product, instrument_token, net_qty, average_price, realized_pnl, updated_at FROM paper_positions ORDER BY trading_symbol",
+                "SELECT trading_symbol, exchange, product, instrument_token, net_qty, average_price, realized_pnl, buy_qty, sell_qty, buy_avg, sell_avg, updated_at FROM paper_positions ORDER BY trading_symbol",
                 (rs, rowNum) -> new PaperPositionRow(
                         rs.getString("trading_symbol"),
                         rs.getString("exchange"),
@@ -39,6 +68,10 @@ public class PaperPositionRepository {
                         rs.getInt("net_qty"),
                         new BigDecimal(rs.getString("average_price")),
                         new BigDecimal(rs.getString("realized_pnl")),
+                        rs.getInt("buy_qty"),
+                        rs.getInt("sell_qty"),
+                        new BigDecimal(rs.getString("buy_avg")),
+                        new BigDecimal(rs.getString("sell_avg")),
                         Instant.parse(rs.getString("updated_at"))
                 )
         );
@@ -47,8 +80,8 @@ public class PaperPositionRepository {
     public void upsert(PaperPositionRow row) {
         jdbcTemplate.update(
                 """
-                INSERT INTO paper_positions (trading_symbol, exchange, product, instrument_token, net_qty, average_price, realized_pnl, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO paper_positions (trading_symbol, exchange, product, instrument_token, net_qty, average_price, realized_pnl, buy_qty, sell_qty, buy_avg, sell_avg, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(trading_symbol) DO UPDATE SET
                     exchange = excluded.exchange,
                     product = excluded.product,
@@ -56,6 +89,10 @@ public class PaperPositionRepository {
                     net_qty = excluded.net_qty,
                     average_price = excluded.average_price,
                     realized_pnl = excluded.realized_pnl,
+                    buy_qty = excluded.buy_qty,
+                    sell_qty = excluded.sell_qty,
+                    buy_avg = excluded.buy_avg,
+                    sell_avg = excluded.sell_avg,
                     updated_at = excluded.updated_at
                 """,
                 row.tradingSymbol(),
@@ -65,6 +102,10 @@ public class PaperPositionRepository {
                 row.netQty(),
                 row.averagePrice().toPlainString(),
                 row.realizedPnl().toPlainString(),
+                row.buyQty(),
+                row.sellQty(),
+                (row.buyAvg() != null ? row.buyAvg() : BigDecimal.ZERO).toPlainString(),
+                (row.sellAvg() != null ? row.sellAvg() : BigDecimal.ZERO).toPlainString(),
                 row.updatedAt().toString()
         );
     }

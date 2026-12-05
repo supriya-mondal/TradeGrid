@@ -1,7 +1,9 @@
 package com.tradegrid.broker.paper;
 
+import com.tradegrid.config.TradeGridConstants;
 import com.tradegrid.domain.DepthLevel;
 import com.tradegrid.domain.Instrument;
+import com.tradegrid.domain.OptionType;
 import com.tradegrid.domain.OrderBookSnapshot;
 import org.springframework.stereotype.Component;
 
@@ -26,10 +28,44 @@ public class SyntheticDepthFeedGenerator {
         }
     }
 
+    public boolean hasAnchor(long token) {
+        return anchorMidPrices.containsKey(token);
+    }
+
+    public void clearAnchors() {
+        anchorMidPrices.clear();
+    }
+
+    public BigDecimal defaultAnchor(Instrument instrument) {
+        if (instrument != null && instrument.strike() != null) {
+            TradeGridConstants.IndexDerivativeSpec spec = TradeGridConstants.specFor(instrument.underlying());
+            if (spec != null) {
+                int atm = spec.defaultPaperAtm();
+                int step = Math.max(1, spec.strikeStep());
+                int strikeInt = instrument.strike().intValue();
+                int intrinsic = instrument.optionType() == OptionType.CE
+                        ? Math.max(0, atm - strikeInt)
+                        : Math.max(0, strikeInt - atm);
+                double stepsAway = Math.abs(strikeInt - atm) / (double) step;
+                double timeValue = Math.max(5.0, 128.5 - stepsAway * 4.3);
+                return roundToTick(BigDecimal.valueOf(intrinsic + timeValue));
+            }
+        }
+        return new BigDecimal("120.00");
+    }
+
+    public OrderBookSnapshot peekSnapshot(Instrument instrument, PaperScenario scenario, Instant now) {
+        BigDecimal mid = anchorMidPrices.computeIfAbsent(
+                instrument.token(),
+                k -> defaultAnchor(instrument)
+        );
+        return buildSnapshot(instrument, mid, scenario, now);
+    }
+
     public OrderBookSnapshot nextTick(Instrument instrument, PaperScenario scenario, Instant now) {
         BigDecimal baseMid = anchorMidPrices.computeIfAbsent(
                 instrument.token(),
-                k -> new BigDecimal("120.00")
+                k -> defaultAnchor(instrument)
         );
 
         int tickDelta = ThreadLocalRandom.current().nextInt(-2, 3);
@@ -40,16 +76,25 @@ public class SyntheticDepthFeedGenerator {
         nextMid = roundToTick(nextMid);
         anchorMidPrices.put(instrument.token(), nextMid);
 
+        return buildSnapshot(instrument, nextMid, scenario, now);
+    }
+
+    private static OrderBookSnapshot buildSnapshot(
+            Instrument instrument,
+            BigDecimal mid,
+            PaperScenario scenario,
+            Instant now
+    ) {
         List<DepthLevel> bids = new ArrayList<>(5);
         List<DepthLevel> asks = new ArrayList<>(5);
 
         int lot = Math.max(1, instrument.lotSize());
         for (int level = 0; level < 5; level++) {
-            BigDecimal bidPrice = roundToTick(nextMid.subtract(TICK.multiply(BigDecimal.valueOf(level + 1))));
+            BigDecimal bidPrice = roundToTick(mid.subtract(TICK.multiply(BigDecimal.valueOf(level + 1))));
             if (bidPrice.compareTo(TICK) < 0) {
                 bidPrice = TICK;
             }
-            BigDecimal askPrice = roundToTick(nextMid.add(TICK.multiply(BigDecimal.valueOf(level + 1))));
+            BigDecimal askPrice = roundToTick(mid.add(TICK.multiply(BigDecimal.valueOf(level + 1))));
 
             int qty = scenario == PaperScenario.THIN_BOOK
                     ? lot * 2
@@ -70,7 +115,7 @@ public class SyntheticDepthFeedGenerator {
                 instrument.tradingSymbol(),
                 List.copyOf(bids),
                 List.copyOf(asks),
-                nextMid,
+                mid,
                 now
         );
     }

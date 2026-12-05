@@ -351,6 +351,8 @@ public class KiteBrokerAdapter implements BrokerAdapter {
                         realised,
                         p.buyQuantity,
                         p.sellQuantity,
+                        BigDecimal.valueOf(p.buyPrice),
+                        BigDecimal.valueOf(p.sellPrice),
                         inst
                 );
                 if (scopeFilter.isManagedPosition(bp)) {

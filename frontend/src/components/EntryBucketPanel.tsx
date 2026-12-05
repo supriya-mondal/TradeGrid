@@ -6,6 +6,7 @@ import type {
   EntryBucketSnapshot,
   Instrument,
   InstrumentChainResponse,
+  InstrumentQuote,
   UnderlyingInfo,
 } from '../types';
 
@@ -30,7 +31,7 @@ const DEFAULT_LEGS: DraftLeg[] = [
     product: 'NRML',
     side: 'BUY',
     lots: 30,
-    desiredLimitPrice: '42.00',
+    desiredLimitPrice: '43.00',
   },
   {
     id: 'leg-2',
@@ -38,7 +39,7 @@ const DEFAULT_LEGS: DraftLeg[] = [
     product: 'NRML',
     side: 'SELL',
     lots: 30,
-    desiredLimitPrice: '128.50',
+    desiredLimitPrice: '128.00',
   },
 ];
 
@@ -59,6 +60,8 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
   const [barrierMode, setBarrierMode] = useState<BucketBarrierMode>('BUCKET_BARRIER');
   const [preview, setPreview] = useState<BucketPreviewResponse | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [quotesBySymbol, setQuotesBySymbol] = useState<Record<string, InstrumentQuote>>({});
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -129,15 +132,47 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
     return () => controller.abort();
   }, [builderOpen, selectedUnderlying, selectedExpiry, atmInput]);
 
+  const legSymbolsKey = Array.from(new Set(legs.map((l) => l.tradingSymbol))).join(',');
+
+  useEffect(() => {
+    if (!builderOpen || !legSymbolsKey) return;
+    let disposed = false;
+
+    const loadQuotes = () => {
+      fetch(`/api/v1/instruments/quotes?symbols=${encodeURIComponent(legSymbolsKey)}`)
+        .then((res) => (res.ok ? res.json() : []))
+        .then((items: InstrumentQuote[]) => {
+          if (disposed || !Array.isArray(items)) return;
+          setQuotesBySymbol((prev) => {
+            const next = { ...prev };
+            for (const q of items) {
+              next[q.tradingSymbol] = q;
+            }
+            return next;
+          });
+        })
+        .catch(() => {});
+    };
+
+    loadQuotes();
+    const timer = window.setInterval(loadQuotes, 2500);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [builderOpen, legSymbolsKey]);
+
   useEffect(() => {
     if (!builderOpen || legs.length === 0) return;
     const valid = legs.every((l) => l.lots > 0 && Number(l.desiredLimitPrice) > 0);
     if (!valid) {
       setPreview(null);
+      setPreviewLoading(false);
       return;
     }
 
     const controller = new AbortController();
+    setPreviewLoading(true);
     const timer = window.setTimeout(() => {
       fetch('/api/v1/buckets/preview', {
         method: 'POST',
@@ -170,12 +205,14 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
         .catch((err) => {
           if (err instanceof Error && err.name === 'AbortError') return;
           setPreviewError(err instanceof Error ? err.message : 'Preview failed');
-        });
+        })
+        .finally(() => setPreviewLoading(false));
     }, 200);
 
     return () => {
       window.clearTimeout(timer);
       controller.abort();
+      setPreviewLoading(false);
     };
   }, [builderOpen, legs, sequential, barrierMode]);
 
@@ -214,6 +251,35 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
 
   const updateLeg = <K extends keyof DraftLeg>(id: string, key: K, value: DraftLeg[K]) => {
     setLegs((prev) => prev.map((l) => (l.id === id ? { ...l, [key]: value } : l)));
+  };
+
+  const applyQuotePriceForLeg = (legId: string, side: 'BUY' | 'SELL', quote: InstrumentQuote | undefined) => {
+    if (!quote) return;
+    const price = side === 'BUY' ? (quote.bestAsk ?? quote.ltp) : (quote.bestBid ?? quote.ltp);
+    if (price != null && price > 0) {
+      updateLeg(legId, 'desiredLimitPrice', price.toFixed(2));
+    }
+  };
+
+  const handleLegSymbolChange = async (legId: string, nextSymbol: string, side: 'BUY' | 'SELL') => {
+    updateLeg(legId, 'tradingSymbol', nextSymbol);
+    const existing = quotesBySymbol[nextSymbol];
+    if (existing) {
+      applyQuotePriceForLeg(legId, side, existing);
+      return;
+    }
+    try {
+      const res = await fetch(`/api/v1/instruments/quotes?symbols=${encodeURIComponent(nextSymbol)}`);
+      if (!res.ok) return;
+      const items: InstrumentQuote[] = await res.json();
+      if (items.length > 0) {
+        const q = items[0];
+        setQuotesBySymbol((prev) => ({ ...prev, [q.tradingSymbol]: q }));
+        applyQuotePriceForLeg(legId, side, q);
+      }
+    } catch {
+      // ignore quote lookup errors
+    }
   };
 
   const loadPreset30Lot = () => {
@@ -280,8 +346,10 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
   };
 
   const handleRemoveBucket = async (bucketId: string) => {
-    await fetch(`/api/v1/buckets/${encodeURIComponent(bucketId)}`, { method: 'DELETE' });
-    onUpdated();
+    const res = await fetch(`/api/v1/buckets/${encodeURIComponent(bucketId)}`, { method: 'DELETE' });
+    if (res.ok) {
+      onUpdated();
+    }
   };
 
   const handleClearFinished = async () => {
@@ -404,7 +472,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
                     className="basket-symbol-select"
                     aria-label="Leg Instrument"
                     value={leg.tradingSymbol}
-                    onChange={(e) => updateLeg(leg.id, 'tradingSymbol', e.target.value)}
+                    onChange={(e) => handleLegSymbolChange(leg.id, e.target.value, leg.side)}
                   >
                     {!hasCurrentInChain && (
                       <option value={leg.tradingSymbol}>{leg.tradingSymbol}</option>
@@ -452,6 +520,21 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
                       value={leg.desiredLimitPrice}
                       onChange={(e) => updateLeg(leg.id, 'desiredLimitPrice', e.target.value)}
                     />
+                    {(() => {
+                      const q = quotesBySymbol[leg.tradingSymbol];
+                      const targetPx = q ? (isBuy ? (q.bestAsk ?? q.ltp) : (q.bestBid ?? q.ltp)) : null;
+                      if (!q || targetPx == null) return null;
+                      return (
+                        <button
+                          type="button"
+                          className="quote-fill-btn num"
+                          title={`Bid ${formatPrice(q.bestBid)} / Ask ${formatPrice(q.bestAsk)} / LTP ${formatPrice(q.ltp)} — Click to fill`}
+                          onClick={() => applyQuotePriceForLeg(leg.id, leg.side, q)}
+                        >
+                          {isBuy ? 'Ask' : 'Bid'} {formatPrice(targetPx)}
+                        </button>
+                      );
+                    })()}
                   </div>
 
                   <button
@@ -497,13 +580,17 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
                 </select>
               )}
 
-              {preview && <span className="wave-preview-pill">{preview.summary}</span>}
+              {preview && (
+                <span className="wave-preview-pill">
+                  {previewLoading ? 'Updating waves...' : preview.summary}
+                </span>
+              )}
             </div>
 
             <button
               type="button"
               className="btn btn-blue"
-              disabled={submitting || !preview}
+              disabled={submitting || legs.some((l) => l.lots <= 0 || Number(l.desiredLimitPrice) <= 0)}
               onClick={handleSubmitBucket}
             >
               {submitting ? 'Placing...' : 'Place Basket'}

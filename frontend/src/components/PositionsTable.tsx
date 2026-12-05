@@ -215,7 +215,10 @@ export function PositionsTable({
               <tr>
                 <th>Product</th>
                 <th>Instrument</th>
-                <th className="num-col">Avg.</th>
+                <th className="num-col">Buy Qty</th>
+                <th className="num-col">Sell Qty</th>
+                <th className="num-col">Avg. Buy</th>
+                <th className="num-col">Avg. Sell</th>
                 <th className="num-col">Realized P&amp;L</th>
                 <th>Status</th>
               </tr>
@@ -233,7 +236,10 @@ export function PositionsTable({
                       <span>{pos.tradingSymbol}</span>
                       <span className="exch-tag">{pos.exchange}</span>
                     </th>
-                    <td className="num-col num">{formatPrice(pos.averagePrice)}</td>
+                    <td className="num-col num buy-qty">{pos.buyQty}</td>
+                    <td className="num-col num sell-qty">{pos.sellQty}</td>
+                    <td className="num-col num">{formatPrice(pos.buyAvg)}</td>
+                    <td className="num-col num">{formatPrice(pos.sellAvg)}</td>
                     <td className={`num-col num ${pnlClass}`} style={{ fontWeight: 500 }}>
                       {formatSignedInr(pos.realizedPnl)}
                     </td>
@@ -246,7 +252,7 @@ export function PositionsTable({
             </tbody>
             <tfoot>
               <tr>
-                <td colSpan={3} className="num-col" style={{ color: 'var(--text-secondary)' }}>
+                <td colSpan={6} className="num-col" style={{ color: 'var(--text-secondary)' }}>
                   Total Realized P&amp;L
                 </td>
                 <td className={`num-col num ${realizedTotalClass}`}>

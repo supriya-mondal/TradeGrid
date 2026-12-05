@@ -33,6 +33,7 @@ TradeGrid starts in **`PAPER`** mode by default so you can place simulated trade
   - **`EXIT ALL (Safe Mode)` Button:** Closes all eligible (non-excluded) open positions via the Smart Limit Chaser.
   - **`Exit Settings` Button:** Opens the **Safe Exit Settings (MVP)** dialog (`Default Exit Sequence`, `Interleaved Batch Size (Lots)`, `Short Safety Cap (%)`, and `Long Step Interval (ms)`).
 - **`Switch to Live` / `Switch to Paper`:** Toggles execution mode (Live switch appears once broker authentication succeeds).
+- **`Paper Sim` (visible in `PAPER` mode):** Opens the **Paper Simulator** dialog to seed sample/custom positions, switch feed scenarios (`NORMAL`, `THIN_BOOK`, `STALE_FEED`, `ZERO_ASK`, `ZERO_BID`), or toggle simulated Short rejections.
 - **`Broker Auth` / `Broker Connected`:** Opens the **TradeGrid Broker Session** dialog to log in, inspect expiry, or log out. Your encrypted daily token (AES-256-GCM) expires automatically at midnight IST.
 - **`Dark` / `Light`:** Switches between dark and light themes.
 
@@ -69,7 +70,7 @@ Click **`+ New Basket`** to build multi-leg option baskets cleanly without hitti
   - Click the **`B`** / **`S`** pill to toggle `BUY` / `SELL`.
   - Choose the strike/instrument from the filtered chain.
   - Click the **`NRML`** / **`MIS`** pill to toggle product type.
-  - Enter **Lots** and **Limit Price (`₹`)**, or use **`30L Spread`** / **`+ Add Leg`**, and **`×`** to remove a leg.
+  - Enter **Lots** and **Limit Price (`₹`)** (click the live **`Ask ₹...`** / **`Bid ₹...`** quote pill next to any leg to auto-fill its current quote), or use **`30L Spread`** / **`+ Add Leg`**, and **`×`** to remove a leg.
 - **Hedged Execution Options:**
   - **`Hedged Sequence (Buys → Sells)`** (default ON).
   - **`All Buys → All Sells`** (`BUCKET_BARRIER`): Waits for all Buy legs in a wave to fill 100% before submitting Sell legs.

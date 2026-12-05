@@ -6,6 +6,7 @@ import { IndexTickerStrip } from './components/IndexTickerStrip';
 import { KiteAuthModal } from './components/KiteAuthModal';
 import { KpiStrip } from './components/KpiStrip';
 import { LiveStatusLog } from './components/LiveStatusLog';
+import { PaperSeedModal } from './components/PaperSeedModal';
 import { PositionsTable } from './components/PositionsTable';
 import { RecoveryBanner } from './components/RecoveryBanner';
 import { RiskControlBar } from './components/RiskControlBar';
@@ -24,6 +25,7 @@ export default function App() {
   const { mtm, auditEvents, safeExitRun, riskStatus, buckets, indices, wsConnected, error, refresh } =
     useTradeStream();
   const [kiteModalOpen, setKiteModalOpen] = useState(false);
+  const [paperModalOpen, setPaperModalOpen] = useState(false);
   const [chaserSettingsOpen, setChaserSettingsOpen] = useState(false);
   const [sequenceMode, setSequenceMode] = useState<ExitSequenceMode>('ALL_SHORTS_THEN_ALL_LONGS');
   const [batchLots, setBatchLots] = useState(5);
@@ -123,6 +125,19 @@ export default function App() {
     refresh();
   };
 
+  const handleEmergencyExitAll = async () => {
+    await fetch('/api/v1/exit/all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'EMERGENCY',
+        sequenceMode,
+        batchLots,
+      }),
+    });
+    refresh();
+  };
+
   const handleAggressiveFill = async (chaserId: string) => {
     await fetch(`/api/v1/chaser/${encodeURIComponent(chaserId)}/aggressive-fill`, {
       method: 'POST',
@@ -185,6 +200,7 @@ export default function App() {
         onTriggerSafeExit={handleExitAll}
         onOpenChaserSettings={() => setChaserSettingsOpen(true)}
         onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+        onOpenPaperSim={() => setPaperModalOpen(true)}
         onOpenKiteAuth={() => setKiteModalOpen(true)}
         onSwitchMode={handleSwitchMode}
       />
@@ -237,6 +253,12 @@ export default function App() {
         </main>
       </div>
 
+      <PaperSeedModal
+        open={paperModalOpen}
+        onClose={() => setPaperModalOpen(false)}
+        onUpdated={refresh}
+      />
+
       <KiteAuthModal
         open={kiteModalOpen}
         onClose={() => setKiteModalOpen(false)}
@@ -252,7 +274,7 @@ export default function App() {
         }}
       />
 
-      <StuckShortAlarmModal run={safeExitRun} />
+      <StuckShortAlarmModal run={safeExitRun} onAggressiveFill={handleEmergencyExitAll} />
     </>
   );
 }
