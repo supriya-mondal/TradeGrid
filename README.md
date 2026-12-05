@@ -1,4 +1,4 @@
-# TradeGrid — Plain-English Guide
+# TradeGrid — Guide
 
 TradeGrid is a **safety-first trading dashboard** for Indian index options (**NIFTY**, **BANKNIFTY**, and **SENSEX**).
 
