@@ -22,6 +22,7 @@ import jakarta.validation.constraints.NotNull;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -69,6 +70,12 @@ public class PaperController {
             @NotNull OrderSide side,
             @Min(1) int lots,
             @NotNull BigDecimal limitPrice
+    ) {
+    }
+
+    public record SimSettingsRequest(
+            @Min(200) long tickIntervalMs,
+            @Min(1) int maxTickStep
     ) {
     }
 
@@ -152,7 +159,25 @@ public class PaperController {
     public Map<String, Object> state() {
         return Map.of(
                 "scenario", paperBrokerAdapter.getGlobalScenario(),
-                "forceRejectSymbols", List.copyOf(paperBrokerAdapter.getForceRejectSymbols())
+                "forceRejectSymbols", List.copyOf(paperBrokerAdapter.getForceRejectSymbols()),
+                "tickIntervalMs", paperBrokerAdapter.getSimulatorTickIntervalMs(),
+                "maxTickStep", paperBrokerAdapter.getSimulatorMaxTickStep()
+        );
+    }
+
+    @PutMapping("/sim-settings")
+    public Map<String, Object> updateSimSettings(@Valid @RequestBody SimSettingsRequest request) {
+        paperBrokerAdapter.setSimulatorTickIntervalMs(request.tickIntervalMs());
+        paperBrokerAdapter.setSimulatorMaxTickStep(request.maxTickStep());
+        auditService.log(
+                AuditSeverity.INFO,
+                "PAPER_SCENARIO",
+                "Simulator settings updated: tick=" + paperBrokerAdapter.getSimulatorTickIntervalMs()
+                        + "ms, maxStep=±" + paperBrokerAdapter.getSimulatorMaxTickStep() + " tick(s)"
+        );
+        return Map.of(
+                "tickIntervalMs", paperBrokerAdapter.getSimulatorTickIntervalMs(),
+                "maxTickStep", paperBrokerAdapter.getSimulatorMaxTickStep()
         );
     }
 

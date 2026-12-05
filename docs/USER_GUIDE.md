@@ -24,7 +24,11 @@ TradeGrid starts in **`PAPER`** mode by default so you can place simulated trade
 ## 2. Dashboard Tour
 
 ### A. Top Bar
-- **TradeGrid Brand & Mode Chip (`PAPER` / `LIVE`):** Shows the active execution mode.
+- **Feed Source (`Sim` / `Live Feed`) & Trading Mode (`Paper` / `Live`) Toggles:**
+  - **`Sim`:** Uses simulated strike/option prices (configurable speed & tick step in `Paper Sim`).
+  - **`Live Feed`:** Uses live Zerodha Kite market ticks during market hours (**Mon–Fri, 9:15 AM – 3:45 PM IST**). Outside market hours, TradeGrid shows a **Market Closed** notification banner.
+  - **`Paper`:** Simulated paper trading (works with either `Sim` or `Live Feed`, completely separate from real orders).
+  - **`Live`:** Real broker execution—enabled **only** when `Sim` is OFF (`Live Feed` ON), `Paper` is OFF, and `Broker Connected`.
 - **`Positions` & `Orders` Tabs:** Switch between your primary `Positions` workspace and the **`Orders`** page (auto-syncs both Order Basket and existing broker orders with live 5-level depth cards, `Chase Now`, manual Price/Lots editing, `↻` latest Bid sync, `Cancel Order`, and full **Order Basket** controls).
 - **Feed Status (`LIVE` / `CONNECTING` / `FEED STALE`):** Green when WebSocket is connected and every open leg has received quotes within `3s`; red if depth is stale or a Short has an empty Ask book.
 - **Safe Exit Controls:**

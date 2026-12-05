@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { ActivePage, ExitSequenceMode, MtmSnapshot } from '../types';
+import type { ActivePage, ExitSequenceMode, FeedSource, MtmSnapshot } from '../types';
 
 interface TopBarProps {
   mtm: MtmSnapshot | null;
@@ -20,6 +20,7 @@ interface TopBarProps {
   onOpenPaperSim: () => void;
   onOpenKiteAuth: () => void;
   onSwitchMode: (mode: 'PAPER' | 'LIVE') => void;
+  onSwitchFeed: (feedSource: FeedSource) => void;
 }
 
 export function TopBar({
@@ -41,6 +42,7 @@ export function TopBar({
   onOpenPaperSim,
   onOpenKiteAuth,
   onSwitchMode,
+  onSwitchFeed,
 }: TopBarProps) {
   const [confirmingExit, setConfirmingExit] = useState(false);
 
@@ -51,8 +53,12 @@ export function TopBar({
   }, [hasOpenPositions, exitActive]);
 
   const mode = mtm?.mode ?? 'PAPER';
+  const feedSource = mtm?.feedSource ?? 'SIMULATOR';
+  const marketOpen = mtm?.marketOpen ?? true;
   const feedHealthy = mtm?.feedHealth.healthy ?? true;
   const kiteConnected = mtm?.kiteConnected ?? false;
+  const isMarketClosedLiveFeed = feedSource === 'LIVE_FEED' && !marketOpen;
+  const canSwitchToLive = feedSource === 'LIVE_FEED' && kiteConnected;
 
   const handleExitClick = () => {
     if (oneClickExit) {
@@ -76,7 +82,54 @@ export function TopBar({
             <path d="M12 15L22 12L12 22L8 18L12 15Z" fill="#e64a19" />
           </svg>
           <h1 className="kite-brand-name">TradeGrid</h1>
-          <span className={`mode-chip ${mode === 'PAPER' ? 'paper' : 'live'}`}>{mode}</span>
+
+          <div className="mode-segmented" role="group" aria-label="Market Data Feed">
+            <button
+              type="button"
+              className={`seg-btn ${feedSource === 'SIMULATOR' ? 'active-sim' : ''}`}
+              disabled={mode === 'LIVE'}
+              title={
+                mode === 'LIVE'
+                  ? 'Switch to Paper Trade before enabling Simulator'
+                  : 'Use simulated strike and option price ticks'
+              }
+              onClick={() => onSwitchFeed('SIMULATOR')}
+            >
+              Sim
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${feedSource === 'LIVE_FEED' ? 'active-live-feed' : ''}`}
+              title="Use live Kite market feed (Mon–Fri, 9:15 AM – 3:45 PM IST)"
+              onClick={() => onSwitchFeed('LIVE_FEED')}
+            >
+              Live Feed
+            </button>
+          </div>
+
+          <div className="mode-segmented" role="group" aria-label="Trading Mode">
+            <button
+              type="button"
+              className={`seg-btn ${mode === 'PAPER' ? 'active-paper' : ''}`}
+              title="Simulated paper trading (separate from real broker orders)"
+              onClick={() => onSwitchMode('PAPER')}
+            >
+              Paper
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${mode === 'LIVE' ? 'active-live' : ''}`}
+              disabled={!canSwitchToLive}
+              title={
+                canSwitchToLive
+                  ? 'Real broker execution'
+                  : 'Turn Live Feed ON (Simulator OFF) and connect Broker to enable Live Trade'
+              }
+              onClick={() => onSwitchMode('LIVE')}
+            >
+              Live
+            </button>
+          </div>
         </div>
 
         <nav className="kite-nav-right" aria-label="Primary">
@@ -102,8 +155,19 @@ export function TopBar({
           </div>
 
           <span className="kite-status-text">
-            <span className={`status-dot ${feedHealthy && wsConnected ? '' : 'stale'}`} aria-hidden="true" />
-            {!feedHealthy ? 'FEED STALE' : wsConnected ? 'LIVE' : 'CONNECTING'}
+            <span
+              className={`status-dot ${
+                isMarketClosedLiveFeed ? 'closed' : feedHealthy && wsConnected ? '' : 'stale'
+              }`}
+              aria-hidden="true"
+            />
+            {isMarketClosedLiveFeed
+              ? 'MARKET CLOSED'
+              : !feedHealthy
+                ? 'FEED STALE'
+                : wsConnected
+                  ? 'LIVE'
+                  : 'CONNECTING'}
           </span>
 
           <div className="exit-controls">
@@ -160,19 +224,7 @@ export function TopBar({
             </button>
           </div>
 
-          {mode === 'PAPER' ? (
-            kiteConnected && (
-              <button type="button" className="btn" onClick={() => onSwitchMode('LIVE')}>
-                Switch to Live
-              </button>
-            )
-          ) : (
-            <button type="button" className="btn" onClick={() => onSwitchMode('PAPER')}>
-              Switch to Paper
-            </button>
-          )}
-
-          {mode === 'PAPER' && (
+          {(mode === 'PAPER' || feedSource === 'SIMULATOR') && (
             <button type="button" className="btn" onClick={onOpenPaperSim}>
               Paper Sim
             </button>

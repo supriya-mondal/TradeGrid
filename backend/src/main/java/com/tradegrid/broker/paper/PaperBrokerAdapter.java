@@ -15,12 +15,16 @@ import com.tradegrid.domain.OrderStatus;
 import com.tradegrid.persistence.PaperOrderRepository;
 import com.tradegrid.persistence.PaperPositionRepository;
 import jakarta.annotation.PostConstruct;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -48,6 +52,9 @@ public class PaperBrokerAdapter implements BrokerAdapter {
     private final Set<String> forceRejectSymbols = ConcurrentHashMap.newKeySet();
     private final Set<String> fillOnCancelSymbols = ConcurrentHashMap.newKeySet();
     private volatile PaperScenario globalScenario = PaperScenario.NORMAL;
+    private volatile boolean useSimulatorFeed = true;
+    private volatile long simulatorTickIntervalMs;
+    private volatile Instant lastSyntheticTickAt;
 
     public PaperBrokerAdapter(
             PaperPositionRepository positionRepository,
@@ -57,24 +64,63 @@ public class PaperBrokerAdapter implements BrokerAdapter {
             KiteBrokerAdapter kiteBrokerAdapter,
             Clock clock
     ) {
+        this(positionRepository, orderRepository, catalog, syntheticGenerator, kiteBrokerAdapter, clock, 500L);
+    }
+
+    @Autowired
+    public PaperBrokerAdapter(
+            PaperPositionRepository positionRepository,
+            PaperOrderRepository orderRepository,
+            DefaultInstrumentCatalog catalog,
+            SyntheticDepthFeedGenerator syntheticGenerator,
+            KiteBrokerAdapter kiteBrokerAdapter,
+            Clock clock,
+            @Value("${tradegrid.paper.synthetic-tick-interval-ms:500}") long initialTickIntervalMs
+    ) {
         this.positionRepository = positionRepository;
         this.orderRepository = orderRepository;
         this.catalog = catalog;
         this.syntheticGenerator = syntheticGenerator;
         this.kiteBrokerAdapter = kiteBrokerAdapter;
         this.clock = clock;
+        this.simulatorTickIntervalMs = Math.max(200L, Math.min(10000L, initialTickIntervalMs));
+        this.lastSyntheticTickAt = clock.instant();
     }
 
     @PostConstruct
     public void init() {
         kiteBrokerAdapter.addDepthListener(snapshot -> {
-            if (!kiteBrokerAdapter.isConnected()) {
+            if (useSimulatorFeed || !kiteBrokerAdapter.isConnected()) {
                 return;
             }
             if (globalScenario == PaperScenario.NORMAL) {
                 publishDepth(snapshot);
             }
         });
+    }
+
+    public boolean isUseSimulatorFeed() {
+        return useSimulatorFeed;
+    }
+
+    public void setUseSimulatorFeed(boolean useSimulatorFeed) {
+        this.useSimulatorFeed = useSimulatorFeed;
+    }
+
+    public long getSimulatorTickIntervalMs() {
+        return simulatorTickIntervalMs;
+    }
+
+    public void setSimulatorTickIntervalMs(long ms) {
+        this.simulatorTickIntervalMs = Math.max(200L, Math.min(10000L, ms));
+    }
+
+    public int getSimulatorMaxTickStep() {
+        return syntheticGenerator.getMaxTickStep();
+    }
+
+    public void setSimulatorMaxTickStep(int step) {
+        syntheticGenerator.setMaxTickStep(step);
     }
 
     @Override
@@ -329,14 +375,17 @@ public class PaperBrokerAdapter implements BrokerAdapter {
         matchOpenOrdersForToken(snapshot != null ? snapshot.instrumentToken() : 0L);
     }
 
-    @Scheduled(fixedDelayString = "${tradegrid.paper.synthetic-tick-interval-ms:500}")
+    @Scheduled(fixedDelay = 250L)
     public void emitSyntheticTicks() {
-        if (kiteBrokerAdapter.isConnected() && globalScenario == PaperScenario.NORMAL && symbolScenarios.isEmpty()) {
+        if (!useSimulatorFeed || subscribedTokens.isEmpty()) {
             return;
         }
-        if (subscribedTokens.isEmpty()) {
+        Instant now = clock.instant();
+        if (lastSyntheticTickAt != null
+                && Duration.between(lastSyntheticTickAt, now).toMillis() < simulatorTickIntervalMs) {
             return;
         }
+        lastSyntheticTickAt = now;
         for (Long token : subscribedTokens) {
             Optional<Instrument> instOpt = catalog.findByToken(token);
             if (instOpt.isEmpty()) {
@@ -347,7 +396,7 @@ public class PaperBrokerAdapter implements BrokerAdapter {
             if (scenario == PaperScenario.STALE_FEED) {
                 continue;
             }
-            OrderBookSnapshot tick = syntheticGenerator.nextTick(inst, scenario, clock.instant());
+            OrderBookSnapshot tick = syntheticGenerator.nextTick(inst, scenario, now);
             publishDepth(tick);
         }
     }

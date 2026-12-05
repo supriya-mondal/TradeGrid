@@ -38,7 +38,12 @@ Open two terminals:
 ## 2. Everyday Guide to the Dashboard
 
 ### A. Top Bar & Live Index Strip
-- **`PAPER` / `LIVE` Badge:** Shows whether you are practicing with fake money (`PAPER`) or trading real money (`LIVE`).
+- **Feed Source (`Sim` vs `Live Feed`):**
+  - **`Sim`:** Moves strike and option prices in simulation (speed & step size configurable in `Paper Sim`).
+  - **`Live Feed`:** Streams real market prices from Kite during market hours (**Mon–Fri, 9:15 AM – 3:45 PM IST**). Outside those hours, a **Market Closed** notice appears.
+- **Trading Mode (`Paper` vs `Live`):**
+  - **`Paper`:** Safe practice trading (works with either `Sim` or `Live Feed`, completely separate from real money).
+  - **`Live`:** Real money execution—only allowed when **`Live Feed` is ON (`Sim` OFF)**, **`Paper` is OFF**, and **`Broker Connected`**.
 - **Feed Health (`LIVE` vs `FEED STALE`):**
   - Green **`LIVE`** means price quotes are fresh.
   - Red **`FEED STALE`** means prices stopped updating for more than 3 seconds (auto-triggers pause so you aren't exited on bad data).

@@ -24,6 +24,8 @@ export function PaperSeedModal({ open, onClose, onUpdated }: PaperSeedModalProps
   const [avgPrice, setAvgPrice] = useState('125.00');
   const [activeScenario, setActiveScenario] = useState<PaperScenario>('NORMAL');
   const [forceRejectSymbols, setForceRejectSymbols] = useState<string[]>([]);
+  const [tickIntervalMs, setTickIntervalMs] = useState<number>(500);
+  const [maxTickStep, setMaxTickStep] = useState<number>(2);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -42,10 +44,21 @@ export function PaperSeedModal({ open, onClose, onUpdated }: PaperSeedModalProps
         .catch(() => {});
       fetch('/api/v1/paper/state')
         .then((r) => (r.ok ? r.json() : null))
-        .then((st: { scenario?: PaperScenario; forceRejectSymbols?: string[] } | null) => {
-          if (st?.scenario) setActiveScenario(st.scenario);
-          if (Array.isArray(st?.forceRejectSymbols)) setForceRejectSymbols(st.forceRejectSymbols);
-        })
+        .then(
+          (
+            st: {
+              scenario?: PaperScenario;
+              forceRejectSymbols?: string[];
+              tickIntervalMs?: number;
+              maxTickStep?: number;
+            } | null,
+          ) => {
+            if (st?.scenario) setActiveScenario(st.scenario);
+            if (Array.isArray(st?.forceRejectSymbols)) setForceRejectSymbols(st.forceRejectSymbols);
+            if (typeof st?.tickIntervalMs === 'number') setTickIntervalMs(st.tickIntervalMs);
+            if (typeof st?.maxTickStep === 'number') setMaxTickStep(st.maxTickStep);
+          },
+        )
         .catch(() => {});
     } else if (!open && dialog.open) {
       dialog.close();
@@ -181,6 +194,17 @@ export function PaperSeedModal({ open, onClose, onUpdated }: PaperSeedModalProps
     onUpdated();
   };
 
+  const updateSimSettings = async (nextInterval: number, nextStep: number) => {
+    setTickIntervalMs(nextInterval);
+    setMaxTickStep(nextStep);
+    await fetch('/api/v1/paper/sim-settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tickIntervalMs: nextInterval, maxTickStep: nextStep }),
+    });
+    onUpdated();
+  };
+
   const clearAll = async () => {
     await fetch('/api/v1/paper/positions', { method: 'DELETE' });
     onUpdated();
@@ -303,6 +327,44 @@ export function PaperSeedModal({ open, onClose, onUpdated }: PaperSeedModalProps
                 onClick={() => triggerScenario(sc)}
               >
                 {sc}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div>
+          <div className="summary-label" style={{ marginBottom: 6 }}>
+            Simulator Speed &amp; Price Movement
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
+            {[
+              { label: 'Fast (500ms)', ms: 500 },
+              { label: 'Normal (1000ms)', ms: 1000 },
+              { label: 'Slow (2000ms)', ms: 2000 },
+            ].map((opt) => (
+              <button
+                key={opt.ms}
+                type="button"
+                className={`btn ${tickIntervalMs === opt.ms ? 'btn-blue' : ''}`}
+                onClick={() => updateSimSettings(opt.ms, maxTickStep)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {[
+              { label: 'Calm (±1 tick)', step: 1 },
+              { label: 'Normal (±2 ticks)', step: 2 },
+              { label: 'Volatile (±5 ticks)', step: 5 },
+            ].map((opt) => (
+              <button
+                key={opt.step}
+                type="button"
+                className={`btn ${maxTickStep === opt.step ? 'btn-blue' : ''}`}
+                onClick={() => updateSimSettings(tickIntervalMs, opt.step)}
+              >
+                {opt.label}
               </button>
             ))}
           </div>

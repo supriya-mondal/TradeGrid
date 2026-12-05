@@ -1,7 +1,11 @@
 package com.tradegrid.mtm;
 
+import com.tradegrid.broker.BrokerRouter;
 import com.tradegrid.broker.kite.KiteBrokerAdapter;
+import com.tradegrid.config.MarketHours;
 import com.tradegrid.config.TradeGridConstants;
+import com.tradegrid.domain.FeedSource;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -21,13 +25,20 @@ import java.util.function.Consumer;
 public class MarketIndexService {
 
     private final KiteBrokerAdapter kiteBrokerAdapter;
+    private final BrokerRouter brokerRouter;
     private final Clock clock;
     private final Map<String, BigDecimal> paperPrices = new ConcurrentHashMap<>();
     private final List<Consumer<List<IndexQuote>>> listeners = new CopyOnWriteArrayList<>();
     private volatile List<IndexQuote> latestQuotes = List.of();
 
     public MarketIndexService(KiteBrokerAdapter kiteBrokerAdapter, Clock clock) {
+        this(kiteBrokerAdapter, null, clock);
+    }
+
+    @Autowired
+    public MarketIndexService(KiteBrokerAdapter kiteBrokerAdapter, BrokerRouter brokerRouter, Clock clock) {
         this.kiteBrokerAdapter = kiteBrokerAdapter;
+        this.brokerRouter = brokerRouter;
         this.clock = clock;
         for (TradeGridConstants.IndexTickerSpec spec : TradeGridConstants.INDEX_TICKERS) {
             paperPrices.put(spec.spotSymbol(), spec.basePrice());
@@ -53,7 +64,8 @@ public class MarketIndexService {
 
     private List<IndexQuote> refreshQuotes() {
         Instant now = clock.instant();
-        Map<String, IndexQuote> live = kiteBrokerAdapter.isConnected()
+        boolean liveFeed = brokerRouter != null && brokerRouter.getFeedSource() == FeedSource.LIVE_FEED;
+        Map<String, IndexQuote> live = (liveFeed && kiteBrokerAdapter.isConnected() && MarketHours.isMarketOpen(now))
                 ? kiteBrokerAdapter.fetchLiveIndexQuotes(TradeGridConstants.INDEX_TICKERS)
                 : Map.of();
 
@@ -66,13 +78,18 @@ public class MarketIndexService {
                 continue;
             }
             BigDecimal current = paperPrices.getOrDefault(spec.spotSymbol(), spec.basePrice());
-            double pctMove = (ThreadLocalRandom.current().nextDouble() - 0.5) * 0.0008;
-            BigDecimal delta = current.multiply(BigDecimal.valueOf(pctMove));
-            BigDecimal nextPrice = current.add(delta).setScale(2, RoundingMode.HALF_UP);
-            if (nextPrice.compareTo(BigDecimal.ONE) < 0) {
-                nextPrice = spec.basePrice();
+            BigDecimal nextPrice;
+            if (liveFeed) {
+                nextPrice = current.setScale(2, RoundingMode.HALF_UP);
+            } else {
+                double pctMove = (ThreadLocalRandom.current().nextDouble() - 0.5) * 0.0008;
+                BigDecimal delta = current.multiply(BigDecimal.valueOf(pctMove));
+                nextPrice = current.add(delta).setScale(2, RoundingMode.HALF_UP);
+                if (nextPrice.compareTo(BigDecimal.ONE) < 0) {
+                    nextPrice = spec.basePrice();
+                }
+                paperPrices.put(spec.spotSymbol(), nextPrice);
             }
-            paperPrices.put(spec.spotSymbol(), nextPrice);
 
             BigDecimal change = nextPrice.subtract(spec.basePrice()).setScale(2, RoundingMode.HALF_UP);
             BigDecimal changePct = spec.basePrice().compareTo(BigDecimal.ZERO) > 0

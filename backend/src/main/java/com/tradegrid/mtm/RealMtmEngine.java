@@ -3,6 +3,7 @@ package com.tradegrid.mtm;
 import com.tradegrid.audit.AuditService;
 import com.tradegrid.broker.BrokerRouter;
 import com.tradegrid.broker.kite.KiteBrokerAdapter;
+import com.tradegrid.config.MarketHours;
 import com.tradegrid.config.TradeGridConstants;
 import com.tradegrid.config.TradeGridProperties;
 import com.tradegrid.domain.AuditSeverity;
@@ -274,6 +275,8 @@ public class RealMtmEngine {
 
         return new MtmSnapshot(
                 brokerRouter.getMode(),
+                brokerRouter.getFeedSource(),
+                MarketHours.isMarketOpen(now),
                 brokerRouter.activeAdapter().isConnected(),
                 brokerRouter.isKiteConnected(),
                 sessionStatus.get(),

@@ -242,7 +242,7 @@ export function OrdersPage({ orders, buckets, openPositions, onRefresh }: Orders
         <div className="risk-bar-title-group">
           <h2 className="section-title">Open Orders ({orders.length})</h2>
           <span className="summary-sub">
-            LIMIT-only · Click any Bid/Offer price or ↻ to sync latest Bid
+            Top 3 depth levels · LIMIT-only · Click any Bid/Offer price or ↻ to sync latest Bid
           </span>
         </div>
 
@@ -272,7 +272,11 @@ export function OrdersPage({ orders, buckets, openPositions, onRefresh }: Orders
             };
             const feedback = feedbackById[order.orderId];
             const isBusy = submittingId === order.orderId;
-            const rows = [0, 1, 2, 3, 4];
+            const visibleBids = order.bids.slice(0, 3);
+            const visibleAsks = order.asks.slice(0, 3);
+            const totalVisibleBidLots = visibleBids.reduce((sum, b) => sum + b.lots, 0);
+            const totalVisibleAskLots = visibleAsks.reduce((sum, a) => sum + a.lots, 0);
+            const rows = [0, 1, 2];
 
             return (
               <article key={order.orderId} className="order-depth-card">
@@ -340,8 +344,8 @@ export function OrdersPage({ orders, buckets, openPositions, onRefresh }: Orders
                     </thead>
                     <tbody>
                       {rows.map((idx) => {
-                        const bid = order.bids[idx];
-                        const ask = order.asks[idx];
+                        const bid = visibleBids[idx];
+                        const ask = visibleAsks[idx];
                         return (
                           <tr key={idx}>
                             <td className="num">{bid ? bid.orders : '—'}</td>
@@ -387,10 +391,10 @@ export function OrdersPage({ orders, buckets, openPositions, onRefresh }: Orders
                     <tfoot>
                       <tr>
                         <td />
-                        <td className="num-col num buy-qty">{order.totalBidLots}</td>
+                        <td className="num-col num buy-qty">{totalVisibleBidLots}</td>
                         <td className="num-col buy-qty">TOTAL</td>
                         <td className="num-col sell-qty">TOTAL</td>
-                        <td className="num-col num sell-qty">{order.totalAskLots}</td>
+                        <td className="num-col num sell-qty">{totalVisibleAskLots}</td>
                         <td />
                       </tr>
                     </tfoot>

@@ -6,6 +6,7 @@ import com.tradegrid.broker.kite.KiteBrokerAdapter;
 import com.tradegrid.config.TradeGridProperties;
 import com.tradegrid.domain.AuditSeverity;
 import com.tradegrid.domain.ExecutionMode;
+import com.tradegrid.domain.FeedSource;
 import com.tradegrid.mtm.RealMtmEngine;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -109,6 +110,7 @@ public class BrokerController {
         auditService.log(AuditSeverity.INFO, "BROKER_AUTH", "Kite Connect authenticated for user " + userId);
 
         if (Boolean.TRUE.equals(body.switchToLive())) {
+            brokerRouter.setFeedSource(FeedSource.LIVE_FEED);
             brokerRouter.setMode(ExecutionMode.LIVE);
             realMtmEngine.refreshPositions();
             auditService.log(AuditSeverity.INFO, "MODE", "Switched to LIVE mode after Kite authentication");
@@ -136,6 +138,7 @@ public class BrokerController {
     public Map<String, Object> status() {
         return Map.of(
                 "mode", brokerRouter.getMode(),
+                "feedSource", brokerRouter.getFeedSource(),
                 "kiteConnected", kiteBrokerAdapter.isConnected(),
                 "configured", kiteBrokerAdapter.isConfigured(),
                 "userId", kiteBrokerAdapter.getUserId() != null ? kiteBrokerAdapter.getUserId() : "",

@@ -3,6 +3,7 @@ import { formatIstTime } from '../format';
 
 interface BrokerStatusResponse {
   mode: 'PAPER' | 'LIVE';
+  feedSource: 'SIMULATOR' | 'LIVE_FEED';
   kiteConnected: boolean;
   configured: boolean;
   userId: string;
@@ -134,6 +135,10 @@ export function KiteAuthModal({ open, onClose, onUpdated }: KiteAuthModalProps) 
               <strong>{status.userId}</strong>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
+              <span style={{ color: 'var(--text-secondary)' }}>Feed Source</span>
+              <strong>{status.feedSource === 'LIVE_FEED' ? 'Live Feed' : 'Simulator'}</strong>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
               <span style={{ color: 'var(--text-secondary)' }}>Active Mode</span>
               <strong>{status.mode}</strong>
             </div>
@@ -179,7 +184,12 @@ export function KiteAuthModal({ open, onClose, onUpdated }: KiteAuthModalProps) 
               <button
                 type="button"
                 className="btn btn-orange"
-                disabled={loading}
+                disabled={loading || status.feedSource !== 'LIVE_FEED'}
+                title={
+                  status.feedSource !== 'LIVE_FEED'
+                    ? 'Switch Feed to Live Feed first to enable Live Trade'
+                    : 'Switch to Live Trade'
+                }
                 onClick={() => handleSwitchMode('LIVE')}
               >
                 Switch to LIVE Mode

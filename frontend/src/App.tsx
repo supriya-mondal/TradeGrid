@@ -14,7 +14,7 @@ import { RiskControlBar } from './components/RiskControlBar';
 import { SafeExitProgressBanner } from './components/SafeExitProgressBanner';
 import { StuckShortAlarmModal } from './components/StuckShortAlarmModal';
 import { TopBar } from './components/TopBar';
-import type { ActivePage, ChaserConfig, ExitSequenceMode, OpenOrderDepthView } from './types';
+import type { ActivePage, ChaserConfig, ExitSequenceMode, FeedSource, OpenOrderDepthView } from './types';
 import { useTradeStream } from './useTradeStream';
 
 interface AuthNotice {
@@ -154,11 +154,37 @@ export default function App() {
   };
 
   const handleSwitchMode = async (mode: 'PAPER' | 'LIVE') => {
-    await fetch('/api/v1/session/mode', {
+    const res = await fetch('/api/v1/session/mode', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ mode }),
     });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      setAuthNotice({
+        type: 'danger',
+        text: body.error || `Could not switch trading mode to ${mode}`,
+      });
+      return;
+    }
+    refresh();
+    void fetchOpenOrders();
+  };
+
+  const handleSwitchFeed = async (feedSource: FeedSource) => {
+    const res = await fetch('/api/v1/session/feed', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ feedSource }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      setAuthNotice({
+        type: 'danger',
+        text: body.error || `Could not switch feed source to ${feedSource}`,
+      });
+      return;
+    }
     refresh();
     void fetchOpenOrders();
   };
@@ -271,11 +297,31 @@ export default function App() {
         onOpenPaperSim={() => setPaperModalOpen(true)}
         onOpenKiteAuth={() => setKiteModalOpen(true)}
         onSwitchMode={handleSwitchMode}
+        onSwitchFeed={handleSwitchFeed}
       />
 
       <IndexTickerStrip indices={indices} />
 
       <div className="kite-container">
+        {mtm && mtm.feedSource === 'LIVE_FEED' && !mtm.marketOpen && (
+          <div className="kite-banner warn" role="status">
+            <div>
+              <strong>Market Closed:</strong> Live Kite market feed runs{' '}
+              <strong>Mon–Fri, 9:15 AM – 3:45 PM IST</strong>.
+              {!mtm.kiteConnected && ' Connect Broker Auth for live market hours.'}
+            </div>
+            {mtm.mode === 'PAPER' && (
+              <button
+                type="button"
+                className="btn btn-blue"
+                onClick={() => handleSwitchFeed('SIMULATOR')}
+              >
+                Switch to Simulator
+              </button>
+            )}
+          </div>
+        )}
+
         {authNotice && (
           <div className={`kite-banner ${authNotice.type === 'success' ? 'warn' : 'danger'}`} role="status">
             <span>{authNotice.text}</span>
@@ -295,7 +341,9 @@ export default function App() {
           <RecoveryBanner onResume={handleResumeSession} />
         )}
 
-        {mtm && <FeedStaleBanner feedHealth={mtm.feedHealth} />}
+        {mtm && !(mtm.feedSource === 'LIVE_FEED' && !mtm.marketOpen) && (
+          <FeedStaleBanner feedHealth={mtm.feedHealth} />
+        )}
 
         <SafeExitProgressBanner run={safeExitRun} onAggressiveFill={handleAggressiveFill} />
 

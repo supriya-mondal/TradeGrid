@@ -7,7 +7,7 @@ import com.tradegrid.broker.paper.PaperBrokerAdapter;
 import com.tradegrid.config.TradeGridConstants;
 import com.tradegrid.config.TradeGridProperties;
 import com.tradegrid.domain.DepthLevel;
-import com.tradegrid.domain.ExecutionMode;
+import com.tradegrid.domain.FeedSource;
 import com.tradegrid.domain.Instrument;
 import com.tradegrid.domain.OptionType;
 import com.tradegrid.domain.OrderBookSnapshot;
@@ -170,7 +170,7 @@ public class InstrumentController {
                 .distinct()
                 .map(sym -> catalog.findBySymbol(sym).map(inst -> {
                     OrderBookSnapshot depth = realMtmEngine.getLatestDepth(inst.token()).orElse(null);
-                    if (depth == null && brokerRouter.getMode() == ExecutionMode.PAPER) {
+                    if (depth == null && brokerRouter.getFeedSource() == FeedSource.SIMULATOR) {
                         depth = paperBrokerAdapter.getOrInitQuote(inst);
                     }
                     BigDecimal bestBid = firstValidPrice(depth != null ? depth.bids() : null);

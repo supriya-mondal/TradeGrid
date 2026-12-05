@@ -21,6 +21,15 @@ public class SyntheticDepthFeedGenerator {
 
     private static final BigDecimal TICK = new BigDecimal("0.05");
     private final Map<Long, BigDecimal> anchorMidPrices = new ConcurrentHashMap<>();
+    private volatile int maxTickStep = 2;
+
+    public int getMaxTickStep() {
+        return maxTickStep;
+    }
+
+    public void setMaxTickStep(int step) {
+        this.maxTickStep = Math.max(1, Math.min(10, step));
+    }
 
     public void setAnchorPrice(long token, BigDecimal price) {
         if (price != null && price.compareTo(BigDecimal.ZERO) > 0) {
@@ -68,7 +77,8 @@ public class SyntheticDepthFeedGenerator {
                 k -> defaultAnchor(instrument)
         );
 
-        int tickDelta = ThreadLocalRandom.current().nextInt(-2, 3);
+        int step = maxTickStep;
+        int tickDelta = ThreadLocalRandom.current().nextInt(-step, step + 1);
         BigDecimal nextMid = baseMid.add(TICK.multiply(BigDecimal.valueOf(tickDelta)));
         if (nextMid.compareTo(new BigDecimal("1.00")) < 0) {
             nextMid = new BigDecimal("1.00");

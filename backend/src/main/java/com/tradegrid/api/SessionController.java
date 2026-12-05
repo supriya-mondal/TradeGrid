@@ -2,8 +2,10 @@ package com.tradegrid.api;
 
 import com.tradegrid.audit.AuditService;
 import com.tradegrid.broker.BrokerRouter;
+import com.tradegrid.config.MarketHours;
 import com.tradegrid.domain.AuditSeverity;
 import com.tradegrid.domain.ExecutionMode;
+import com.tradegrid.domain.FeedSource;
 import com.tradegrid.domain.SessionStatus;
 import com.tradegrid.mtm.RealMtmEngine;
 import com.tradegrid.persistence.SessionStateRepository;
@@ -16,6 +18,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.time.Clock;
 import java.util.Map;
 
 @RestController
@@ -25,24 +28,30 @@ public class SessionController {
     public record ModeSwitchRequest(@NotNull ExecutionMode mode) {
     }
 
+    public record FeedSwitchRequest(@NotNull FeedSource feedSource) {
+    }
+
     private final RealMtmEngine realMtmEngine;
     private final BrokerRouter brokerRouter;
     private final SessionStateRepository sessionStateRepository;
     private final AuditService auditService;
     private final GlobalRiskEvaluator riskEvaluator;
+    private final Clock clock;
 
     public SessionController(
             RealMtmEngine realMtmEngine,
             BrokerRouter brokerRouter,
             SessionStateRepository sessionStateRepository,
             AuditService auditService,
-            GlobalRiskEvaluator riskEvaluator
+            GlobalRiskEvaluator riskEvaluator,
+            Clock clock
     ) {
         this.realMtmEngine = realMtmEngine;
         this.brokerRouter = brokerRouter;
         this.sessionStateRepository = sessionStateRepository;
         this.auditService = auditService;
         this.riskEvaluator = riskEvaluator;
+        this.clock = clock;
     }
 
     @PostMapping("/resume")
@@ -59,7 +68,23 @@ public class SessionController {
     public Map<String, Object> switchMode(@Valid @RequestBody ModeSwitchRequest request) {
         brokerRouter.setMode(request.mode());
         realMtmEngine.refreshPositions();
-        auditService.log(AuditSeverity.INFO, "MODE", "Execution mode switched to " + request.mode());
-        return Map.of("mode", brokerRouter.getMode());
+        auditService.log(AuditSeverity.INFO, "MODE", "Trading mode switched to " + request.mode());
+        return Map.of(
+                "mode", brokerRouter.getMode(),
+                "feedSource", brokerRouter.getFeedSource(),
+                "marketOpen", MarketHours.isMarketOpen(clock.instant())
+        );
+    }
+
+    @PostMapping("/feed")
+    public Map<String, Object> switchFeed(@Valid @RequestBody FeedSwitchRequest request) {
+        brokerRouter.setFeedSource(request.feedSource());
+        realMtmEngine.markDirty();
+        auditService.log(AuditSeverity.INFO, "FEED_SOURCE", "Market data feed switched to " + request.feedSource());
+        return Map.of(
+                "feedSource", brokerRouter.getFeedSource(),
+                "mode", brokerRouter.getMode(),
+                "marketOpen", MarketHours.isMarketOpen(clock.instant())
+        );
     }
 }

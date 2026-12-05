@@ -1,4 +1,5 @@
 export type ExecutionMode = 'PAPER' | 'LIVE';
+export type FeedSource = 'SIMULATOR' | 'LIVE_FEED';
 export type SessionStatus = 'ACTIVE' | 'RECOVERY_PAUSED';
 export type AuditSeverity = 'INFO' | 'WARN' | 'ERROR' | 'CRITICAL';
 export type PositionType = 'SHORT' | 'LONG';
@@ -288,6 +289,8 @@ export interface IndexQuote {
 
 export interface MtmSnapshot {
   mode: ExecutionMode;
+  feedSource: FeedSource;
+  marketOpen: boolean;
   brokerConnected: boolean;
   kiteConnected: boolean;
   sessionStatus: SessionStatus;

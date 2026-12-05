@@ -74,24 +74,27 @@ body {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
   position: sticky;
   top: 0;
-  z-index: 10;
+  z-index: 30;
 }
 
 .kite-nav-inner {
   max-width: 1380px;
   margin-inline: auto;
-  padding: 0 24px;
-  height: 52px;
+  padding: 6px 20px;
+  min-height: 52px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 
 .kite-brand {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .kite-brand-name {
@@ -104,20 +107,25 @@ body {
 .kite-nav-right {
   display: flex;
   align-items: center;
-  gap: 18px;
+  justify-content: flex-end;
+  gap: 10px;
+  row-gap: 6px;
+  flex-wrap: wrap;
 }
 
 .kite-nav-tabs {
   display: inline-flex;
   align-items: center;
   gap: 14px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .kite-nav-tab {
   appearance: none;
   border: none;
   background: transparent;
-  height: 52px;
+  height: 36px;
   display: inline-flex;
   align-items: center;
   font-family: inherit;
@@ -127,6 +135,7 @@ body {
   border-bottom: 2px solid transparent;
   padding-inline: 2px;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .kite-nav-tab:hover {
@@ -145,6 +154,8 @@ body {
   font-size: 11px;
   font-weight: 500;
   color: var(--text-secondary);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .status-dot {
@@ -156,6 +167,67 @@ body {
 
 .status-dot.stale {
   background: var(--kite-red);
+}
+
+.status-dot.closed {
+  background: var(--kite-orange);
+}
+
+.mode-segmented {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border-input);
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--bg-subtle);
+  flex-shrink: 0;
+}
+
+.seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.seg-btn + .seg-btn {
+  border-left: 1px solid var(--border-input);
+}
+
+.seg-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.seg-btn.active-sim {
+  background: var(--kite-blue);
+  color: #ffffff;
+}
+
+.seg-btn.active-live-feed {
+  background: var(--kite-green);
+  color: #ffffff;
+}
+
+.seg-btn.active-paper {
+  background: var(--tag-mis-bg);
+  color: var(--tag-mis-fg);
+}
+
+.seg-btn.active-live {
+  background: var(--kite-red);
+  color: #ffffff;
 }
 
 .mode-chip {
@@ -202,7 +274,13 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.kite-nav .btn {
+  padding: 5px 10px;
 }
 
 .btn:hover:not(:disabled) {
@@ -234,13 +312,20 @@ body {
   background: #e64a19;
 }
 
-.btn-green,
-.btn-green:disabled {
+.btn-green {
   background: var(--kite-green);
   border-color: var(--kite-green);
   color: #ffffff;
   opacity: 0.92;
-  cursor: default;
+  cursor: pointer;
+}
+
+.btn-green:disabled {
+  background: var(--kite-green);
+  border-color: var(--kite-green);
+  color: #ffffff;
+  opacity: 0.7;
+  cursor: not-allowed;
 }
 
 .btn-link {
@@ -662,8 +747,15 @@ dialog::backdrop {
 .exit-controls {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 6px;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+
+@media (max-width: 720px) {
+  .exit-controls {
+    flex-wrap: wrap;
+  }
 }
 
 .exit-seq-select {
@@ -1474,6 +1566,7 @@ dialog.alarm-dialog {
 }
 
 .depth-book-table thead th {
+  position: static;
   background: transparent;
   padding: 6px 10px;
   font-size: 11px;
