@@ -1,0 +1,70 @@
+package com.tradegrid.api;
+
+import com.tradegrid.execution.bucket.BucketPreviewResponse;
+import com.tradegrid.execution.bucket.CreateBucketRequest;
+import com.tradegrid.execution.bucket.EntryBucketOrchestrator;
+import com.tradegrid.execution.bucket.EntryBucketSnapshot;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.List;
+import java.util.Map;
+
+@RestController
+@RequestMapping("/api/v1/buckets")
+public class BucketController {
+
+    private final EntryBucketOrchestrator bucketOrchestrator;
+
+    public BucketController(EntryBucketOrchestrator bucketOrchestrator) {
+        this.bucketOrchestrator = bucketOrchestrator;
+    }
+
+    @GetMapping
+    public List<EntryBucketSnapshot> listBuckets() {
+        return bucketOrchestrator.listBuckets();
+    }
+
+    @PostMapping("/preview")
+    public BucketPreviewResponse preview(@RequestBody CreateBucketRequest request) {
+        return bucketOrchestrator.preview(request);
+    }
+
+    @PostMapping
+    public EntryBucketSnapshot createBucket(@RequestBody CreateBucketRequest request) {
+        return bucketOrchestrator.submitBucket(request);
+    }
+
+    @PostMapping("/{bucketId}/legs/{legId}/chase")
+    public Map<String, Object> chaseLeg(@PathVariable String bucketId, @PathVariable String legId) {
+        boolean triggered = bucketOrchestrator.chaseLeg(bucketId, legId);
+        return Map.of("bucketId", bucketId, "legId", legId, "triggered", triggered);
+    }
+
+    @PostMapping("/{bucketId}/cancel")
+    public EntryBucketSnapshot cancelBucket(@PathVariable String bucketId) {
+        return bucketOrchestrator.cancelBucket(bucketId);
+    }
+
+    @PostMapping("/{bucketId}/retry-sell")
+    public EntryBucketSnapshot retrySell(@PathVariable String bucketId) {
+        return bucketOrchestrator.retryHaltedSell(bucketId);
+    }
+
+    @DeleteMapping("/{bucketId}")
+    public Map<String, Object> removeBucket(@PathVariable String bucketId) {
+        bucketOrchestrator.removeBucket(bucketId);
+        return Map.of("removed", bucketId);
+    }
+
+    @DeleteMapping("/finished")
+    public Map<String, Object> clearFinished() {
+        int removed = bucketOrchestrator.clearFinishedBuckets();
+        return Map.of("removedCount", removed);
+    }
+}

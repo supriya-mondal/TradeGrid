@@ -1,0 +1,755 @@
+package com.tradegrid.broker.kite;
+
+import com.tradegrid.broker.BrokerAdapter;
+import com.tradegrid.broker.DefaultInstrumentCatalog;
+import com.tradegrid.config.TradeGridConstants;
+import com.tradegrid.config.TradeGridProperties;
+import com.tradegrid.domain.BrokerOrder;
+import com.tradegrid.domain.BrokerPosition;
+import com.tradegrid.domain.Exchange;
+import com.tradegrid.domain.ExecutionMode;
+import com.tradegrid.domain.Instrument;
+import com.tradegrid.domain.OptionType;
+import com.tradegrid.domain.OrderBookSnapshot;
+import com.tradegrid.domain.OrderRequest;
+import com.tradegrid.domain.OrderSide;
+import com.tradegrid.domain.OrderStatus;
+import com.tradegrid.domain.OrderType;
+import com.tradegrid.domain.ProductType;
+import com.tradegrid.domain.ScopeFilter;
+import com.tradegrid.mtm.IndexQuote;
+import com.tradegrid.persistence.KiteSessionRepository;
+import com.zerodhatech.kiteconnect.KiteConnect;
+import com.zerodhatech.kiteconnect.kitehttp.exceptions.KiteException;
+import com.zerodhatech.kiteconnect.utils.Constants;
+import com.zerodhatech.models.LTPQuote;
+import com.zerodhatech.models.OHLCQuote;
+import com.zerodhatech.models.Order;
+import com.zerodhatech.models.OrderParams;
+import com.zerodhatech.models.OrderResponse;
+import com.zerodhatech.models.Position;
+import com.zerodhatech.models.Profile;
+import com.zerodhatech.models.Tick;
+import com.zerodhatech.models.User;
+import com.zerodhatech.ticker.KiteTicker;
+import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
+
+@Component
+public class KiteBrokerAdapter implements BrokerAdapter {
+
+    private static final Logger log = LoggerFactory.getLogger(KiteBrokerAdapter.class);
+    private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
+
+    private final DefaultInstrumentCatalog catalog;
+    private final ScopeFilter scopeFilter;
+    private final TradeGridProperties properties;
+    private final KiteSessionRepository sessionRepository;
+    private final TokenEncryptor tokenEncryptor;
+    private final Clock clock;
+
+    private final List<Consumer<OrderBookSnapshot>> depthListeners = new CopyOnWriteArrayList<>();
+    private final Map<Long, String> tokenToSymbol = new ConcurrentHashMap<>();
+    private final Set<Long> subscribedTokens = ConcurrentHashMap.newKeySet();
+    private final Map<String, CachedSpotPrice> spotCache = new ConcurrentHashMap<>();
+
+    private record CachedSpotPrice(BigDecimal price, Instant fetchedAt) {
+    }
+
+    private volatile KiteConnect kiteConnect;
+    private volatile KiteTicker kiteTicker;
+    private volatile String userId;
+    private volatile Instant expiresAt;
+    private volatile boolean connected;
+
+    public KiteBrokerAdapter(
+            DefaultInstrumentCatalog catalog,
+            ScopeFilter scopeFilter,
+            TradeGridProperties properties,
+            KiteSessionRepository sessionRepository,
+            TokenEncryptor tokenEncryptor,
+            Clock clock
+    ) {
+        this.catalog = catalog;
+        this.scopeFilter = scopeFilter;
+        this.properties = properties;
+        this.sessionRepository = sessionRepository;
+        this.tokenEncryptor = tokenEncryptor;
+        this.clock = clock;
+        catalog.all().forEach(inst -> tokenToSymbol.put(inst.token(), inst.tradingSymbol()));
+    }
+
+    public boolean isConfigured() {
+        return properties.kite() != null
+                && properties.kite().apiKey() != null && !properties.kite().apiKey().isBlank()
+                && properties.kite().apiSecret() != null && !properties.kite().apiSecret().isBlank();
+    }
+
+    public String buildLoginUrl() {
+        if (!isConfigured()) {
+            throw new IllegalStateException("KITE_API_KEY and KITE_API_SECRET environment variables are not configured");
+        }
+        return new KiteConnect(properties.kite().apiKey().trim()).getLoginURL();
+    }
+
+    public synchronized String completeLoginWithRequestToken(String requestToken) {
+        if (!isConfigured()) {
+            throw new IllegalStateException("KITE_API_KEY and KITE_API_SECRET environment variables are not configured");
+        }
+        if (requestToken == null || requestToken.isBlank()) {
+            throw new IllegalArgumentException("Missing request_token from Kite callback");
+        }
+
+        String apiKey = properties.kite().apiKey().trim();
+        String apiSecret = properties.kite().apiSecret().trim();
+
+        try {
+            KiteConnect client = new KiteConnect(apiKey);
+            configureSessionExpiryHook(client);
+
+            User user = client.generateSession(requestToken.trim(), apiSecret);
+            client.setAccessToken(user.accessToken);
+            if (user.publicToken != null) {
+                client.setPublicToken(user.publicToken);
+            }
+
+            String resolvedUserId = (user.userId != null && !user.userId.isBlank())
+                    ? user.userId
+                    : resolveProfileUserId(client);
+            Instant sessionExpiry = endOfCurrentIstDay();
+
+            String encSeed = encryptionSeed();
+            sessionRepository.save(
+                    resolvedUserId,
+                    tokenEncryptor.encrypt(user.accessToken, encSeed),
+                    tokenEncryptor.encrypt(user.publicToken, encSeed),
+                    sessionExpiry
+            );
+
+            loadIndexOptionInstruments(client);
+            connectTicker(client);
+
+            this.kiteConnect = client;
+            this.userId = resolvedUserId;
+            this.expiresAt = sessionExpiry;
+            this.connected = true;
+            return resolvedUserId;
+        } catch (KiteException e) {
+            this.connected = false;
+            throw new IllegalStateException("Kite session exchange failed: " + e.message + " (code " + e.code + ")", e);
+        } catch (Exception e) {
+            this.connected = false;
+            throw new IllegalStateException("Kite session exchange failed: " + e.getMessage(), e);
+        }
+    }
+
+    public synchronized boolean restorePersistedSessionIfValid() {
+        if (!isConfigured()) {
+            return false;
+        }
+        Optional<KiteSessionRepository.KiteSessionRow> rowOpt = sessionRepository.findActive();
+        if (rowOpt.isEmpty()) {
+            return false;
+        }
+
+        KiteSessionRepository.KiteSessionRow row = rowOpt.get();
+        Instant now = clock.instant();
+        if (!now.isBefore(row.expiresAt())) {
+            log.info("Stored Kite session expired at {}; clearing", row.expiresAt());
+            sessionRepository.deleteAll();
+            return false;
+        }
+
+        try {
+            String encSeed = encryptionSeed();
+            String accessToken = tokenEncryptor.decrypt(row.encryptedAccessToken(), encSeed);
+            String publicToken = tokenEncryptor.decrypt(row.encryptedPublicToken(), encSeed);
+
+            KiteConnect client = new KiteConnect(properties.kite().apiKey().trim());
+            configureSessionExpiryHook(client);
+            client.setAccessToken(accessToken);
+            if (publicToken != null) {
+                client.setPublicToken(publicToken);
+            }
+
+            // Validate token against Kite profile API
+            client.getProfile();
+            loadIndexOptionInstruments(client);
+            connectTicker(client);
+
+            this.kiteConnect = client;
+            this.userId = row.userId();
+            this.expiresAt = row.expiresAt();
+            this.connected = true;
+            log.info("Restored encrypted Kite session for user {} (expires {})", row.userId(), row.expiresAt());
+            return true;
+        } catch (Exception | KiteException e) {
+            log.warn("Stored Kite session is invalid or expired on Kite servers; clearing: {}", e.getMessage());
+            sessionRepository.deleteAll();
+            this.connected = false;
+            return false;
+        }
+    }
+
+    public synchronized void logout() {
+        KiteConnect client = this.kiteConnect;
+        if (client != null && connected) {
+            try {
+                client.logout();
+            } catch (Exception | KiteException e) {
+                log.debug("Best-effort Kite logout error: {}", e.getMessage());
+            }
+        }
+        disconnectTicker();
+        sessionRepository.deleteAll();
+        this.kiteConnect = null;
+        this.userId = null;
+        this.expiresAt = null;
+        this.connected = false;
+    }
+
+    public String getUserId() {
+        return userId;
+    }
+
+    public Instant getExpiresAt() {
+        return expiresAt;
+    }
+
+    public Optional<BigDecimal> fetchUnderlyingSpotLtp(String underlying) {
+        KiteConnect client = this.kiteConnect;
+        if (!isConnected() || client == null || underlying == null || underlying.isBlank()) {
+            return Optional.empty();
+        }
+        String key = underlying.trim().toUpperCase();
+        String spotSymbol = TradeGridConstants.spotSymbolFor(key);
+        if (spotSymbol == null) {
+            return Optional.empty();
+        }
+        Instant now = clock.instant();
+        CachedSpotPrice cached = spotCache.get(key);
+        if (cached != null && Duration.between(cached.fetchedAt(), now).toSeconds() < TradeGridConstants.SPOT_LTP_CACHE_SECONDS) {
+            return Optional.of(cached.price());
+        }
+        try {
+            Map<String, LTPQuote> quotes = client.getLTP(new String[]{spotSymbol});
+            LTPQuote quote = quotes != null ? quotes.get(spotSymbol) : null;
+            if (quote != null && quote.lastPrice > 0) {
+                BigDecimal price = BigDecimal.valueOf(quote.lastPrice);
+                spotCache.put(key, new CachedSpotPrice(price, now));
+                return Optional.of(price);
+            }
+        } catch (Exception | KiteException e) {
+            log.debug("Failed to fetch Kite spot LTP for {}: {}", spotSymbol, e.getMessage());
+        }
+        return Optional.empty();
+    }
+
+    public Map<String, IndexQuote> fetchLiveIndexQuotes(List<TradeGridConstants.IndexTickerSpec> specs) {
+        KiteConnect client = this.kiteConnect;
+        if (!isConnected() || client == null || specs == null || specs.isEmpty()) {
+            return Map.of();
+        }
+        String[] symbols = specs.stream()
+                .map(TradeGridConstants.IndexTickerSpec::spotSymbol)
+                .toArray(String[]::new);
+        try {
+            Map<String, OHLCQuote> raw = client.getOHLC(symbols);
+            if (raw == null || raw.isEmpty()) {
+                return Map.of();
+            }
+            Instant now = clock.instant();
+            Map<String, IndexQuote> result = new java.util.LinkedHashMap<>();
+            for (TradeGridConstants.IndexTickerSpec spec : specs) {
+                OHLCQuote q = raw.get(spec.spotSymbol());
+                if (q != null && q.lastPrice > 0) {
+                    BigDecimal ltp = BigDecimal.valueOf(q.lastPrice).setScale(2, RoundingMode.HALF_UP);
+                    BigDecimal prevClose = (q.ohlc != null && q.ohlc.close > 0)
+                            ? BigDecimal.valueOf(q.ohlc.close).setScale(2, RoundingMode.HALF_UP)
+                            : ltp;
+                    BigDecimal change = ltp.subtract(prevClose).setScale(2, RoundingMode.HALF_UP);
+                    BigDecimal changePct = prevClose.compareTo(BigDecimal.ZERO) > 0
+                            ? change.multiply(BigDecimal.valueOf(100)).divide(prevClose, 2, RoundingMode.HALF_UP)
+                            : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+                    result.put(spec.spotSymbol(), new IndexQuote(
+                            spec.spotSymbol(),
+                            spec.label(),
+                            ltp,
+                            change,
+                            changePct,
+                            now
+                    ));
+                }
+            }
+            return result;
+        } catch (Exception | KiteException e) {
+            log.debug("Failed to fetch Kite OHLC index quotes: {}", e.getMessage());
+            return Map.of();
+        }
+    }
+
+    @Override
+    public ExecutionMode getMode() {
+        return ExecutionMode.LIVE;
+    }
+
+    @Override
+    public boolean isConnected() {
+        return connected && (expiresAt == null || clock.instant().isBefore(expiresAt));
+    }
+
+    @Override
+    public List<BrokerPosition> fetchOpenPositions() {
+        KiteConnect client = this.kiteConnect;
+        if (!isConnected() || client == null) {
+            return List.of();
+        }
+        try {
+            Map<String, List<Position>> positionsMap = client.getPositions();
+            List<Position> netPositions = positionsMap != null ? positionsMap.get("net") : List.of();
+            if (netPositions == null) {
+                return List.of();
+            }
+
+            List<BrokerPosition> managed = new ArrayList<>();
+            for (Position p : netPositions) {
+                long token = parseToken(p.instrumentToken);
+                Instrument inst = resolveInstrument(p.tradingSymbol, p.exchange, token);
+                if (inst == null) {
+                    continue;
+                }
+                BigDecimal avgPrice = BigDecimal.valueOf(p.averagePrice);
+                BigDecimal realised = p.realised != null ? BigDecimal.valueOf(p.realised) : BigDecimal.ZERO;
+
+                BrokerPosition bp = new BrokerPosition(
+                        p.tradingSymbol,
+                        p.exchange,
+                        p.product,
+                        token,
+                        p.netQuantity,
+                        avgPrice,
+                        realised,
+                        p.buyQuantity,
+                        p.sellQuantity,
+                        inst
+                );
+                if (scopeFilter.isManagedPosition(bp)) {
+                    tokenToSymbol.put(token, p.tradingSymbol);
+                    managed.add(bp);
+                }
+            }
+            return managed;
+        } catch (KiteException e) {
+            log.warn("Kite getPositions error {}: {}", e.code, e.message);
+            return List.of();
+        } catch (Exception e) {
+            log.error("Failed to fetch Kite positions", e);
+            return List.of();
+        }
+    }
+
+    @Override
+    public List<BrokerOrder> fetchOpenOrders() {
+        KiteConnect client = this.kiteConnect;
+        if (!isConnected() || client == null) {
+            return List.of();
+        }
+        try {
+            List<Order> allOrders = client.getOrders();
+            if (allOrders == null) {
+                return List.of();
+            }
+            List<BrokerOrder> open = new ArrayList<>();
+            for (Order o : allOrders) {
+                if (!"OPEN".equalsIgnoreCase(o.status) && !"TRIGGER PENDING".equalsIgnoreCase(o.status)) {
+                    continue;
+                }
+                if ((!"NFO".equals(o.exchange) && !"BFO".equals(o.exchange))
+                        || (!"NRML".equals(o.product) && !"MIS".equals(o.product))) {
+                    continue;
+                }
+                open.add(new BrokerOrder(
+                        o.orderId,
+                        o.tradingSymbol,
+                        Exchange.valueOf(o.exchange),
+                        ProductType.valueOf(o.product),
+                        OrderSide.valueOf(o.transactionType),
+                        OrderType.LIMIT,
+                        parseBigDecimal(o.price),
+                        parseInt(o.quantity),
+                        parseInt(o.filledQuantity),
+                        OrderStatus.OPEN,
+                        o.statusMessage,
+                        o.orderTimestamp != null ? o.orderTimestamp.toInstant() : clock.instant()
+                ));
+            }
+            return open;
+        } catch (KiteException e) {
+            log.warn("Kite getOrders error {}: {}", e.code, e.message);
+            return List.of();
+        } catch (Exception e) {
+            log.error("Failed to fetch Kite orders", e);
+            return List.of();
+        }
+    }
+
+    @Override
+    public Optional<BrokerOrder> fetchOrder(String orderId) {
+        KiteConnect client = this.kiteConnect;
+        if (!isConnected() || client == null) {
+            return Optional.empty();
+        }
+        try {
+            List<Order> history = client.getOrderHistory(orderId);
+            if (history == null || history.isEmpty()) {
+                return Optional.empty();
+            }
+            Order o = history.get(history.size() - 1);
+            OrderStatus mappedStatus = switch (o.status != null ? o.status.toUpperCase() : "") {
+                case "COMPLETE" -> OrderStatus.COMPLETE;
+                case "CANCELLED" -> OrderStatus.CANCELLED;
+                case "REJECTED" -> OrderStatus.REJECTED;
+                default -> OrderStatus.OPEN;
+            };
+            return Optional.of(new BrokerOrder(
+                    o.orderId,
+                    o.tradingSymbol,
+                    Exchange.valueOf(o.exchange),
+                    ProductType.valueOf(o.product),
+                    OrderSide.valueOf(o.transactionType),
+                    OrderType.LIMIT,
+                    parseBigDecimal(o.price),
+                    parseInt(o.quantity),
+                    parseInt(o.filledQuantity),
+                    mappedStatus,
+                    o.statusMessage,
+                    o.orderTimestamp != null ? o.orderTimestamp.toInstant() : clock.instant()
+            ));
+        } catch (KiteException e) {
+            log.warn("Kite getOrderHistory error {}: {}", e.code, e.message);
+            return Optional.empty();
+        } catch (Exception e) {
+            log.error("Failed to fetch Kite order {}", orderId, e);
+            return Optional.empty();
+        }
+    }
+
+    @Override
+    public void subscribeDepth(Set<Long> instrumentTokens) {
+        if (instrumentTokens == null || instrumentTokens.isEmpty()) {
+            return;
+        }
+        subscribedTokens.addAll(instrumentTokens);
+        KiteTicker ticker = this.kiteTicker;
+        if (ticker != null && ticker.isConnectionOpen()) {
+            ArrayList<Long> tokenList = new ArrayList<>(instrumentTokens);
+            ticker.subscribe(tokenList);
+            ticker.setMode(tokenList, KiteTicker.modeFull);
+        }
+    }
+
+    @Override
+    public void addDepthListener(Consumer<OrderBookSnapshot> listener) {
+        depthListeners.add(listener);
+    }
+
+    @Override
+    public String placeOrder(OrderRequest request) {
+        KiteConnect client = requireClient();
+        OrderParams params = new OrderParams();
+        params.exchange = request.exchange().name();
+        params.tradingsymbol = request.tradingSymbol();
+        params.transactionType = request.side().name();
+        params.quantity = request.quantity();
+        params.price = request.price().doubleValue();
+        params.product = request.product().name();
+        params.orderType = Constants.ORDER_TYPE_LIMIT;
+        params.validity = Constants.VALIDITY_DAY;
+        params.tag = request.tag();
+
+        try {
+            OrderResponse response = client.placeOrder(params, Constants.VARIETY_REGULAR);
+            return response.orderId;
+        } catch (KiteException e) {
+            throw new IllegalStateException("Kite placeOrder rejected: " + e.message, e);
+        } catch (IOException e) {
+            throw new IllegalStateException("Kite placeOrder IO error: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public void modifyOrder(String orderId, BigDecimal newPrice, int newQuantity) {
+        KiteConnect client = requireClient();
+        OrderParams params = new OrderParams();
+        params.orderType = Constants.ORDER_TYPE_LIMIT;
+        params.validity = Constants.VALIDITY_DAY;
+        params.price = newPrice.doubleValue();
+        params.quantity = newQuantity;
+
+        try {
+            client.modifyOrder(orderId, params, Constants.VARIETY_REGULAR);
+        } catch (KiteException e) {
+            throw new IllegalStateException("Kite modifyOrder rejected: " + e.message, e);
+        } catch (IOException e) {
+            throw new IllegalStateException("Kite modifyOrder IO error: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public void cancelOrder(String orderId) {
+        KiteConnect client = requireClient();
+        try {
+            client.cancelOrder(orderId, Constants.VARIETY_REGULAR);
+        } catch (KiteException e) {
+            throw new IllegalStateException("Kite cancelOrder rejected: " + e.message, e);
+        } catch (IOException e) {
+            throw new IllegalStateException("Kite cancelOrder IO error: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public Collection<Instrument> getInstrumentMaster() {
+        return catalog.all();
+    }
+
+    @Override
+    public Optional<Instrument> findInstrument(String tradingSymbol) {
+        return catalog.findBySymbol(tradingSymbol);
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        disconnectTicker();
+    }
+
+    private void configureSessionExpiryHook(KiteConnect client) {
+        client.setSessionExpiryHook(() -> {
+            log.warn("Kite Connect session expired; clearing persisted session");
+            sessionRepository.deleteAll();
+            this.connected = false;
+        });
+    }
+
+    private String resolveProfileUserId(KiteConnect client) throws IOException, KiteException {
+        Profile profile = client.getProfile();
+        return profile.userShortname != null && !profile.userShortname.isBlank()
+                ? profile.userShortname
+                : profile.userName;
+    }
+
+    private Instant endOfCurrentIstDay() {
+        return LocalDate.now(clock.withZone(IST))
+                .atTime(23, 59, 59)
+                .atZone(IST)
+                .toInstant();
+    }
+
+    private String encryptionSeed() {
+        String custom = properties.kite().tokenEncryptionSecret();
+        if (custom != null && !custom.isBlank()) {
+            return custom.trim();
+        }
+        return properties.kite().apiSecret().trim() + ":tradegrid-kite-session";
+    }
+
+    private void loadIndexOptionInstruments(KiteConnect client) {
+        for (String exchange : List.of("NFO", "BFO")) {
+            try {
+                List<com.zerodhatech.models.Instrument> raw = client.getInstruments(exchange);
+                if (raw == null) {
+                    continue;
+                }
+                int registered = 0;
+                for (com.zerodhatech.models.Instrument ki : raw) {
+                    if (scopeFilter.isManagedInstrument(
+                            ki.getExchange(),
+                            "NRML",
+                            ki.getName(),
+                            ki.getInstrument_type()
+                    )) {
+                        Instrument domainInst = KiteTickMapper.toDomainInstrument(ki);
+                        if (domainInst != null) {
+                            catalog.register(domainInst);
+                            tokenToSymbol.put(domainInst.token(), domainInst.tradingSymbol());
+                            registered++;
+                        }
+                    }
+                }
+                log.info("Loaded {} {} index option instruments from Kite", registered, exchange);
+            } catch (Exception | KiteException e) {
+                log.warn("Could not load {} instrument master from Kite: {}", exchange, e.getMessage());
+            }
+        }
+    }
+
+    private void connectTicker(KiteConnect client) {
+        disconnectTicker();
+        KiteTicker ticker = new KiteTicker(client.getAccessToken(), client.getApiKey());
+        ticker.setTryReconnection(true);
+        try {
+            ticker.setMaximumRetries(10);
+            ticker.setMaximumRetryInterval(30);
+        } catch (KiteException e) {
+            log.warn("Failed to configure KiteTicker reconnection settings: {}", e.message);
+        }
+
+        ticker.setOnConnectedListener(() -> {
+            log.info("KiteTicker connected");
+            if (!subscribedTokens.isEmpty()) {
+                ArrayList<Long> tokens = new ArrayList<>(subscribedTokens);
+                ticker.subscribe(tokens);
+                ticker.setMode(tokens, KiteTicker.modeFull);
+            }
+        });
+
+        ticker.setOnDisconnectedListener(() -> log.warn("KiteTicker disconnected"));
+
+        ticker.setOnErrorListener(new com.zerodhatech.ticker.OnError() {
+            @Override
+            public void onError(Exception exception) {
+                log.warn("KiteTicker exception: {}", exception.getMessage());
+            }
+
+            @Override
+            public void onError(KiteException kiteException) {
+                log.warn("KiteTicker KiteException: {}", kiteException.message);
+            }
+
+            @Override
+            public void onError(String error) {
+                log.warn("KiteTicker error: {}", error);
+            }
+        });
+
+        ticker.setOnTickerArrivalListener((ArrayList<Tick> ticks) -> {
+            if (ticks == null || ticks.isEmpty()) {
+                return;
+            }
+            Instant now = clock.instant();
+            for (Tick tick : ticks) {
+                OrderBookSnapshot snapshot = KiteTickMapper.toOrderBookSnapshot(tick, tokenToSymbol, now);
+                for (Consumer<OrderBookSnapshot> listener : depthListeners) {
+                    listener.accept(snapshot);
+                }
+            }
+        });
+
+        ticker.setOnOrderUpdateListener(order -> {
+            if (order != null) {
+                log.info("Kite order update: {} {} status={}", order.orderId, order.tradingSymbol, order.status);
+            }
+        });
+
+        this.kiteTicker = ticker;
+        ticker.connect();
+    }
+
+    private void disconnectTicker() {
+        KiteTicker existing = this.kiteTicker;
+        if (existing != null) {
+            try {
+                existing.disconnect();
+            } catch (Exception e) {
+                log.debug("Error disconnecting KiteTicker: {}", e.getMessage());
+            }
+            this.kiteTicker = null;
+        }
+    }
+
+    private KiteConnect requireClient() {
+        KiteConnect client = this.kiteConnect;
+        if (!isConnected() || client == null) {
+            throw new IllegalStateException("Kite Connect is not authenticated or session expired");
+        }
+        return client;
+    }
+
+    private Instrument resolveInstrument(String symbol, String exchangeStr, long token) {
+        Optional<Instrument> existing = catalog.findBySymbol(symbol);
+        if (existing.isPresent()) {
+            return existing.get();
+        }
+        if ((!"NFO".equals(exchangeStr) && !"BFO".equals(exchangeStr))
+                || (!symbol.endsWith("CE") && !symbol.endsWith("PE"))) {
+            return null;
+        }
+        String underlying = extractUnderlying(symbol);
+        if (underlying == null) {
+            return null;
+        }
+        OptionType optionType = symbol.endsWith("CE") ? OptionType.CE : OptionType.PE;
+        Instrument dynamic = new Instrument(
+                token,
+                symbol,
+                Exchange.valueOf(exchangeStr),
+                underlying,
+                BigDecimal.ZERO,
+                LocalDate.now(clock).plusDays(7),
+                optionType,
+                defaultLotSize(underlying),
+                KiteTickMapper.defaultFreezeQty(underlying),
+                TradeGridConstants.TICK_SIZE,
+                TradeGridConstants.DEFAULT_UPPER_CIRCUIT,
+                TradeGridConstants.DEFAULT_LOWER_CIRCUIT
+        );
+        catalog.register(dynamic);
+        return dynamic;
+    }
+
+    private static String extractUnderlying(String symbol) {
+        for (String u : List.of("MIDCPNIFTY", "BANKNIFTY", "FINNIFTY", "NIFTY", "SENSEX", "BANKEX")) {
+            if (symbol.startsWith(u)) {
+                return u;
+            }
+        }
+        return null;
+    }
+
+    private static int defaultLotSize(String underlying) {
+        return TradeGridConstants.lotSizeFor(underlying);
+    }
+
+    private static long parseToken(String tokenStr) {
+        try {
+            return tokenStr != null && !tokenStr.isBlank() ? Long.parseLong(tokenStr.trim()) : 0L;
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
+    }
+
+    private static BigDecimal parseBigDecimal(String val) {
+        try {
+            return val != null && !val.isBlank() ? new BigDecimal(val.trim()) : BigDecimal.ZERO;
+        } catch (NumberFormatException e) {
+            return BigDecimal.ZERO;
+        }
+    }
+
+    private static int parseInt(String val) {
+        try {
+            return val != null && !val.isBlank() ? Integer.parseInt(val.trim()) : 0;
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+}

@@ -1,0 +1,127 @@
+package com.tradegrid.execution.chaser;
+
+import com.tradegrid.audit.AuditService;
+import com.tradegrid.broker.BrokerAdapter;
+import com.tradegrid.domain.Instrument;
+import com.tradegrid.domain.ProductType;
+import com.tradegrid.execution.BrokerRateLimiter;
+import com.tradegrid.execution.ChaserConfig;
+import com.tradegrid.execution.ChaserProfile;
+import com.tradegrid.execution.ChaserTaskSnapshot;
+import com.tradegrid.execution.ExitMode;
+import com.tradegrid.mtm.RealMtmEngine;
+import com.tradegrid.persistence.ChaserSettingsRepository;
+import com.tradegrid.persistence.SafeExitRepository;
+import org.springframework.stereotype.Service;
+
+import java.time.Clock;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+@Service
+public class SmartLimitChaserService {
+
+    private final ChaserPriceCalculator priceCalculator;
+    private final BrokerRateLimiter rateLimiter;
+    private final RealMtmEngine realMtmEngine;
+    private final SafeExitRepository safeExitRepository;
+    private final ChaserSettingsRepository settingsRepository;
+    private final AuditService auditService;
+    private final Clock clock;
+
+    private final Map<String, ChaserTask> activeTasks = new ConcurrentHashMap<>();
+
+    public SmartLimitChaserService(
+            ChaserPriceCalculator priceCalculator,
+            BrokerRateLimiter rateLimiter,
+            RealMtmEngine realMtmEngine,
+            SafeExitRepository safeExitRepository,
+            ChaserSettingsRepository settingsRepository,
+            AuditService auditService,
+            Clock clock
+    ) {
+        this.priceCalculator = priceCalculator;
+        this.rateLimiter = rateLimiter;
+        this.realMtmEngine = realMtmEngine;
+        this.safeExitRepository = safeExitRepository;
+        this.settingsRepository = settingsRepository;
+        this.auditService = auditService;
+        this.clock = clock;
+    }
+
+    public ChaserConfig getConfig() {
+        return settingsRepository.load();
+    }
+
+    public ChaserConfig updateConfig(ChaserConfig config) {
+        return settingsRepository.save(config);
+    }
+
+    public ChaserTask createTask(
+            String runId,
+            Instrument instrument,
+            ProductType product,
+            ChaserProfile profile,
+            ExitMode exitMode,
+            int targetQty,
+            BrokerAdapter broker
+    ) {
+        String chaserId = "CHS-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        ChaserConfig config = getConfig();
+        ChaserTask task = new ChaserTask(
+                chaserId,
+                runId,
+                instrument,
+                product,
+                profile,
+                exitMode,
+                targetQty,
+                config,
+                broker,
+                priceCalculator,
+                rateLimiter,
+                () -> realMtmEngine.getLatestDepth(instrument.token()).orElse(null),
+                safeExitRepository,
+                auditService,
+                clock
+        );
+        activeTasks.put(chaserId, task);
+        return task;
+    }
+
+    public ChaserTaskSnapshot runToCompletion(ChaserTask task, Runnable onTickUpdate) {
+        while (!task.isTerminal()) {
+            task.step();
+            if (onTickUpdate != null) {
+                onTickUpdate.run();
+            }
+            if (!task.isTerminal()) {
+                try {
+                    Thread.sleep(50L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        return task.snapshot();
+    }
+
+    public boolean triggerAggressiveFill(String chaserId) {
+        ChaserTask task = activeTasks.get(chaserId);
+        if (task == null || task.isTerminal()) {
+            return false;
+        }
+        task.requestAggressiveFill();
+        return true;
+    }
+
+    public List<ChaserTaskSnapshot> snapshotsForRun(String runId) {
+        return activeTasks.values().stream()
+                .map(ChaserTask::snapshot)
+                .filter(s -> runId.equals(s.runId()))
+                .toList();
+    }
+}

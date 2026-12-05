@@ -1,0 +1,18 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: trade-grid
+  datasource:
+    url: jdbc:sqlite:./data/tradegrid.db
+    driver-class-name: org.sqlite.JDBC
+    hikari:
+      maximum-pool-size: 1
+
+tradegrid:
+  kite:
+    api-key: ${KITE_API_KEY:}
+    api-secret: ${KITE_API_SECRET:}
+    frontend-redirect-url: ${KITE_FRONTEND_REDIRECT_URL:http://localhost:5173}
+    token-encryption-secret: ${KITE_TOKEN_ENCRYPTION_SECRET:}

@@ -1,0 +1,151 @@
+package com.tradegrid.api;
+
+import com.tradegrid.audit.AuditService;
+import com.tradegrid.broker.BrokerRouter;
+import com.tradegrid.broker.kite.KiteBrokerAdapter;
+import com.tradegrid.config.TradeGridProperties;
+import com.tradegrid.domain.AuditSeverity;
+import com.tradegrid.domain.ExecutionMode;
+import com.tradegrid.mtm.RealMtmEngine;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.util.UriComponentsBuilder;
+
+import java.net.URI;
+import java.util.Map;
+
+@RestController
+@RequestMapping("/api/v1/broker")
+public class BrokerController {
+
+    private static final String CALLBACK_PATH = "/api/v1/broker/auth/kite/callback";
+
+    public record ExchangeRequestTokenBody(
+            @NotBlank String requestToken,
+            Boolean switchToLive
+    ) {
+    }
+
+    private final KiteBrokerAdapter kiteBrokerAdapter;
+    private final BrokerRouter brokerRouter;
+    private final RealMtmEngine realMtmEngine;
+    private final AuditService auditService;
+    private final TradeGridProperties properties;
+
+    public BrokerController(
+            KiteBrokerAdapter kiteBrokerAdapter,
+            BrokerRouter brokerRouter,
+            RealMtmEngine realMtmEngine,
+            AuditService auditService,
+            TradeGridProperties properties
+    ) {
+        this.kiteBrokerAdapter = kiteBrokerAdapter;
+        this.brokerRouter = brokerRouter;
+        this.realMtmEngine = realMtmEngine;
+        this.auditService = auditService;
+        this.properties = properties;
+    }
+
+    @GetMapping("/auth/kite/login-url")
+    public Map<String, Object> loginUrl() {
+        boolean configured = kiteBrokerAdapter.isConfigured();
+        return Map.of(
+                "configured", configured,
+                "loginUrl", configured ? kiteBrokerAdapter.buildLoginUrl() : "",
+                "callbackPath", CALLBACK_PATH
+        );
+    }
+
+    @GetMapping("/auth/kite/callback")
+    public ResponseEntity<Void> callback(
+            @RequestParam(name = "request_token", required = false) String requestToken,
+            @RequestParam(name = "status", required = false) String status
+    ) {
+        String frontendBase = frontendRedirectBase();
+        if (!"success".equalsIgnoreCase(status) || requestToken == null || requestToken.isBlank()) {
+            auditService.log(AuditSeverity.WARN, "BROKER_AUTH", "Kite login cancelled or failed (status=" + status + ")");
+            URI errorUri = UriComponentsBuilder.fromUriString(frontendBase)
+                    .queryParam("kite_auth", "error")
+                    .queryParam("reason", status != null ? status : "missing_request_token")
+                    .build()
+                    .toUri();
+            return ResponseEntity.status(HttpStatus.FOUND).header(HttpHeaders.LOCATION, errorUri.toString()).build();
+        }
+
+        try {
+            String userId = kiteBrokerAdapter.completeLoginWithRequestToken(requestToken);
+            auditService.log(AuditSeverity.INFO, "BROKER_AUTH", "Kite Connect authenticated for user " + userId);
+            realMtmEngine.markDirty();
+
+            URI successUri = UriComponentsBuilder.fromUriString(frontendBase)
+                    .queryParam("kite_auth", "success")
+                    .queryParam("user", userId)
+                    .build()
+                    .toUri();
+            return ResponseEntity.status(HttpStatus.FOUND).header(HttpHeaders.LOCATION, successUri.toString()).build();
+        } catch (Exception e) {
+            auditService.log(AuditSeverity.ERROR, "BROKER_AUTH", "Kite callback exchange failed: " + e.getMessage());
+            URI errorUri = UriComponentsBuilder.fromUriString(frontendBase)
+                    .queryParam("kite_auth", "error")
+                    .queryParam("reason", e.getMessage() != null ? e.getMessage() : "exchange_failed")
+                    .build()
+                    .toUri();
+            return ResponseEntity.status(HttpStatus.FOUND).header(HttpHeaders.LOCATION, errorUri.toString()).build();
+        }
+    }
+
+    @PostMapping("/auth/kite/exchange")
+    public Map<String, Object> exchangeRequestToken(@Valid @RequestBody ExchangeRequestTokenBody body) {
+        String userId = kiteBrokerAdapter.completeLoginWithRequestToken(body.requestToken());
+        auditService.log(AuditSeverity.INFO, "BROKER_AUTH", "Kite Connect authenticated for user " + userId);
+
+        if (Boolean.TRUE.equals(body.switchToLive())) {
+            brokerRouter.setMode(ExecutionMode.LIVE);
+            realMtmEngine.refreshPositions();
+            auditService.log(AuditSeverity.INFO, "MODE", "Switched to LIVE mode after Kite authentication");
+        } else {
+            realMtmEngine.markDirty();
+        }
+
+        return status();
+    }
+
+    @PostMapping("/auth/kite/logout")
+    public Map<String, Object> logout() {
+        kiteBrokerAdapter.logout();
+        if (brokerRouter.getMode() == ExecutionMode.LIVE) {
+            brokerRouter.setMode(ExecutionMode.PAPER);
+            realMtmEngine.refreshPositions();
+        } else {
+            realMtmEngine.markDirty();
+        }
+        auditService.log(AuditSeverity.INFO, "BROKER_AUTH", "Kite Connect session logged out and cleared");
+        return status();
+    }
+
+    @GetMapping("/status")
+    public Map<String, Object> status() {
+        return Map.of(
+                "mode", brokerRouter.getMode(),
+                "kiteConnected", kiteBrokerAdapter.isConnected(),
+                "configured", kiteBrokerAdapter.isConfigured(),
+                "userId", kiteBrokerAdapter.getUserId() != null ? kiteBrokerAdapter.getUserId() : "",
+                "expiresAt", kiteBrokerAdapter.getExpiresAt() != null ? kiteBrokerAdapter.getExpiresAt().toString() : "",
+                "callbackPath", CALLBACK_PATH
+        );
+    }
+
+    private String frontendRedirectBase() {
+        String configured = properties.kite() != null ? properties.kite().frontendRedirectUrl() : null;
+        return (configured != null && !configured.isBlank()) ? configured.trim() : "http://localhost:5173";
+    }
+}

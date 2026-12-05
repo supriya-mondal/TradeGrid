@@ -1,0 +1,256 @@
+package com.tradegrid.mtm;
+
+import com.tradegrid.audit.AuditService;
+import com.tradegrid.broker.BrokerRouter;
+import com.tradegrid.config.TradeGridConstants;
+import com.tradegrid.config.TradeGridProperties;
+import com.tradegrid.domain.AuditSeverity;
+import com.tradegrid.domain.BrokerPosition;
+import com.tradegrid.domain.Exchange;
+import com.tradegrid.domain.Instrument;
+import com.tradegrid.domain.ManagedPosition;
+import com.tradegrid.domain.OrderBookSnapshot;
+import com.tradegrid.domain.PositionType;
+import com.tradegrid.domain.ProductType;
+import com.tradegrid.domain.ScopeFilter;
+import com.tradegrid.domain.SessionStatus;
+import jakarta.annotation.PostConstruct;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
+
+@Service
+public class RealMtmEngine {
+
+    private final Clock clock;
+    private final BrokerRouter brokerRouter;
+    private final DepthSweepCalculator depthSweepCalculator;
+    private final ScopeFilter scopeFilter;
+    private final AuditService auditService;
+    private final long staleThresholdMs;
+
+    private final Map<Long, OrderBookSnapshot> latestDepth = new ConcurrentHashMap<>();
+    private final List<BrokerPosition> cachedPositions = new CopyOnWriteArrayList<>();
+    private final AtomicReference<SessionStatus> sessionStatus = new AtomicReference<>(SessionStatus.ACTIVE);
+    private final AtomicBoolean dirty = new AtomicBoolean(true);
+    private volatile boolean lastFeedHealthy = true;
+
+    public RealMtmEngine(
+            Clock clock,
+            BrokerRouter brokerRouter,
+            DepthSweepCalculator depthSweepCalculator,
+            ScopeFilter scopeFilter,
+            AuditService auditService,
+            TradeGridProperties properties
+    ) {
+        this.clock = clock;
+        this.brokerRouter = brokerRouter;
+        this.depthSweepCalculator = depthSweepCalculator;
+        this.scopeFilter = scopeFilter;
+        this.auditService = auditService;
+        this.staleThresholdMs = properties.mtm() != null
+                ? properties.mtm().staleThresholdMs()
+                : TradeGridConstants.MTM_STALE_THRESHOLD_MS;
+    }
+
+    @PostConstruct
+    public void init() {
+        brokerRouter.registerDepthListener(this::onDepthUpdate);
+    }
+
+    public void onDepthUpdate(OrderBookSnapshot snapshot) {
+        if (snapshot == null) {
+            return;
+        }
+        latestDepth.put(snapshot.instrumentToken(), snapshot);
+        dirty.set(true);
+    }
+
+    public Optional<OrderBookSnapshot> getLatestDepth(long instrumentToken) {
+        return Optional.ofNullable(latestDepth.get(instrumentToken));
+    }
+
+    public void refreshPositions() {
+        List<BrokerPosition> fetched = brokerRouter.activeAdapter().fetchOpenPositions().stream()
+                .filter(scopeFilter::isManagedPosition)
+                .toList();
+        cachedPositions.clear();
+        cachedPositions.addAll(fetched);
+
+        Set<Long> tokens = fetched.stream()
+                .filter(p -> p.netQty() != 0)
+                .map(BrokerPosition::instrumentToken)
+                .collect(Collectors.toSet());
+        if (!tokens.isEmpty()) {
+            brokerRouter.activeAdapter().subscribeDepth(tokens);
+        }
+        dirty.set(true);
+    }
+
+    public void setSessionStatus(SessionStatus status) {
+        sessionStatus.set(status);
+        dirty.set(true);
+    }
+
+    public SessionStatus getSessionStatus() {
+        return sessionStatus.get();
+    }
+
+    public boolean consumeDirty() {
+        return dirty.getAndSet(false);
+    }
+
+    public void markDirty() {
+        dirty.set(true);
+    }
+
+    public MtmSnapshot evaluateSnapshot() {
+        Instant now = clock.instant();
+        List<ManagedPosition> managedPositions = new ArrayList<>();
+        List<ManagedPosition> closedPositions = new ArrayList<>();
+        BigDecimal totalRealMtm = BigDecimal.ZERO;
+        BigDecimal totalRealizedPnl = BigDecimal.ZERO;
+        List<String> staleSymbols = new ArrayList<>();
+        List<String> indeterminateAskSymbols = new ArrayList<>();
+
+        for (BrokerPosition pos : cachedPositions) {
+            if (pos.realizedPnl() != null) {
+                totalRealizedPnl = totalRealizedPnl.add(pos.realizedPnl());
+            }
+            Instrument inst = pos.instrument();
+            int lotSize = Math.max(1, inst.lotSize());
+            BigDecimal realized = pos.realizedPnl() != null
+                    ? pos.realizedPnl().setScale(2, RoundingMode.HALF_UP)
+                    : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+
+            if (pos.netQty() == 0) {
+                closedPositions.add(new ManagedPosition(
+                        pos.tradingSymbol(),
+                        Exchange.valueOf(pos.exchange()),
+                        ProductType.valueOf(pos.product()),
+                        pos.instrumentToken(),
+                        inst.underlying(),
+                        inst.strike(),
+                        inst.expiry(),
+                        inst.optionType(),
+                        lotSize,
+                        0,
+                        0,
+                        pos.sellQty() > pos.buyQty() ? PositionType.SHORT : PositionType.LONG,
+                        pos.averagePrice().setScale(2, RoundingMode.HALF_UP),
+                        null,
+                        null,
+                        realized,
+                        false,
+                        false,
+                        false,
+                        false,
+                        null
+                ));
+                continue;
+            }
+
+            OrderBookSnapshot depth = latestDepth.get(pos.instrumentToken());
+            boolean stale = depth == null || depth.lastTickAt() == null
+                    || Duration.between(depth.lastTickAt(), now).toMillis() > staleThresholdMs;
+
+            DepthSweepResult sweep = depthSweepCalculator.calculate(pos.netQty(), pos.averagePrice(), depth);
+
+            if (stale) {
+                staleSymbols.add(pos.tradingSymbol());
+            }
+            if (sweep.indeterminateAsk()) {
+                indeterminateAskSymbols.add(pos.tradingSymbol());
+            }
+            if (sweep.realPnl() != null) {
+                totalRealMtm = totalRealMtm.add(sweep.realPnl());
+            }
+
+            int lots = Math.abs(pos.netQty()) / lotSize;
+
+            managedPositions.add(new ManagedPosition(
+                    pos.tradingSymbol(),
+                    Exchange.valueOf(pos.exchange()),
+                    ProductType.valueOf(pos.product()),
+                    pos.instrumentToken(),
+                    inst.underlying(),
+                    inst.strike(),
+                    inst.expiry(),
+                    inst.optionType(),
+                    lotSize,
+                    pos.netQty(),
+                    lots,
+                    pos.netQty() < 0 ? PositionType.SHORT : PositionType.LONG,
+                    pos.averagePrice().setScale(2, RoundingMode.HALF_UP),
+                    sweep.sweepPrice() != null ? sweep.sweepPrice().setScale(2, RoundingMode.HALF_UP) : null,
+                    sweep.realPnl(),
+                    realized,
+                    sweep.thinBook(),
+                    sweep.illiquid(),
+                    stale,
+                    sweep.indeterminateAsk(),
+                    depth != null ? depth.lastTickAt() : null
+            ));
+        }
+
+        boolean healthy = staleSymbols.isEmpty() && indeterminateAskSymbols.isEmpty();
+        FeedHealthStatus feedHealth = new FeedHealthStatus(
+                healthy,
+                healthy ? "LIVE" : "FEED_STALE",
+                List.copyOf(staleSymbols),
+                List.copyOf(indeterminateAskSymbols)
+        );
+
+        return new MtmSnapshot(
+                brokerRouter.getMode(),
+                brokerRouter.activeAdapter().isConnected(),
+                brokerRouter.isKiteConnected(),
+                sessionStatus.get(),
+                totalRealMtm.setScale(2, RoundingMode.HALF_UP),
+                totalRealizedPnl.setScale(2, RoundingMode.HALF_UP),
+                feedHealth,
+                List.copyOf(managedPositions),
+                List.copyOf(closedPositions),
+                now
+        );
+    }
+
+    @Scheduled(fixedDelayString = "${tradegrid.mtm.watchdog-interval-ms:500}")
+    public void feedWatchdog() {
+        MtmSnapshot snapshot = evaluateSnapshot();
+        boolean currentlyHealthy = snapshot.feedHealth().healthy();
+        if (currentlyHealthy != lastFeedHealthy) {
+            lastFeedHealthy = currentlyHealthy;
+            if (!currentlyHealthy) {
+                auditService.log(
+                        AuditSeverity.WARN,
+                        "FEED_HEALTH",
+                        "Feed stale or indeterminate Ask detected: stale=" + snapshot.feedHealth().staleSymbols()
+                                + ", noAsk=" + snapshot.feedHealth().indeterminateAskSymbols()
+                );
+            } else {
+                auditService.log(
+                        AuditSeverity.INFO,
+                        "FEED_HEALTH",
+                        "Market depth feed recovered and is LIVE"
+                );
+            }
+        }
+        dirty.set(true);
+    }
+}
