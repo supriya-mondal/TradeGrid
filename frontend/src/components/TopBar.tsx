@@ -1,14 +1,17 @@
 import { useEffect, useState } from 'react';
-import type { ExitSequenceMode, MtmSnapshot } from '../types';
+import type { ActivePage, ExitSequenceMode, MtmSnapshot } from '../types';
 
 interface TopBarProps {
   mtm: MtmSnapshot | null;
   wsConnected: boolean;
   theme: 'light' | 'dark';
+  activePage: ActivePage;
+  openOrdersCount: number;
   sequenceMode: ExitSequenceMode;
   hasOpenPositions: boolean;
   exitActive: boolean;
   oneClickExit: boolean;
+  onSelectPage: (page: ActivePage) => void;
   onChangeSequenceMode: (mode: ExitSequenceMode) => void;
   onToggleOneClickExit: (enabled: boolean) => void;
   onTriggerSafeExit: () => void;
@@ -23,10 +26,13 @@ export function TopBar({
   mtm,
   wsConnected,
   theme,
+  activePage,
+  openOrdersCount,
   sequenceMode,
   hasOpenPositions,
   exitActive,
   oneClickExit,
+  onSelectPage,
   onChangeSequenceMode,
   onToggleOneClickExit,
   onTriggerSafeExit,
@@ -74,7 +80,26 @@ export function TopBar({
         </div>
 
         <nav className="kite-nav-right" aria-label="Primary">
-          <span className="kite-nav-tab">Positions</span>
+          <div className="kite-nav-tabs" role="tablist" aria-label="Workspace pages">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activePage === 'POSITIONS'}
+              className={`kite-nav-tab ${activePage === 'POSITIONS' ? 'active' : ''}`}
+              onClick={() => onSelectPage('POSITIONS')}
+            >
+              Positions
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activePage === 'ORDERS'}
+              className={`kite-nav-tab ${activePage === 'ORDERS' ? 'active' : ''}`}
+              onClick={() => onSelectPage('ORDERS')}
+            >
+              Orders{openOrdersCount > 0 ? ` (${openOrdersCount})` : ''}
+            </button>
+          </div>
 
           <span className="kite-status-text">
             <span className={`status-dot ${feedHealthy && wsConnected ? '' : 'stale'}`} aria-hidden="true" />

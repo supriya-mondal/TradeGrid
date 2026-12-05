@@ -6,6 +6,10 @@ import com.tradegrid.broker.paper.PaperBrokerAdapter;
 import com.tradegrid.broker.paper.PaperScenario;
 import com.tradegrid.domain.AuditSeverity;
 import com.tradegrid.domain.Instrument;
+import com.tradegrid.domain.OrderRequest;
+import com.tradegrid.domain.OrderSide;
+import com.tradegrid.domain.OrderType;
+import com.tradegrid.domain.ProductType;
 import com.tradegrid.execution.bucket.EntryBucketOrchestrator;
 import com.tradegrid.mtm.RealMtmEngine;
 import com.tradegrid.persistence.PositionExclusionRepository;
@@ -56,6 +60,15 @@ public class PaperController {
     public record SimulateRejectRequest(
             @NotBlank String tradingSymbol,
             boolean reject
+    ) {
+    }
+
+    public record SeedOrderRequest(
+            @NotBlank String tradingSymbol,
+            @NotBlank String product,
+            @NotNull OrderSide side,
+            @Min(1) int lots,
+            @NotNull BigDecimal limitPrice
     ) {
     }
 
@@ -165,5 +178,30 @@ public class PaperController {
                 "Force reject for " + request.tradingSymbol() + " set to " + request.reject()
         );
         return Map.of("tradingSymbol", request.tradingSymbol(), "reject", request.reject());
+    }
+
+    @PostMapping("/orders")
+    public Map<String, Object> seedOrder(@Valid @RequestBody SeedOrderRequest request) {
+        Instrument inst = catalog.findBySymbol(request.tradingSymbol())
+                .orElseThrow(() -> new IllegalArgumentException("Unsupported instrument: " + request.tradingSymbol()));
+        int qty = request.lots() * Math.max(1, inst.lotSize());
+        String orderId = paperBrokerAdapter.placeOrder(new OrderRequest(
+                inst.tradingSymbol(),
+                inst.exchange(),
+                ProductType.valueOf(request.product()),
+                request.side(),
+                OrderType.LIMIT,
+                request.limitPrice(),
+                qty,
+                "BROKER-SIM"
+        ));
+        realMtmEngine.refreshPositions();
+        auditService.log(
+                AuditSeverity.INFO,
+                "PAPER_SEED",
+                "Seeded simulated broker order " + orderId + ": " + request.side() + " "
+                        + request.lots() + "L " + inst.tradingSymbol() + " @ ₹" + request.limitPrice()
+        );
+        return Map.of("orderId", orderId);
     }
 }

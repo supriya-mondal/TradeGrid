@@ -69,6 +69,7 @@ public class KiteBrokerAdapter implements BrokerAdapter {
     private final Clock clock;
 
     private final List<Consumer<OrderBookSnapshot>> depthListeners = new CopyOnWriteArrayList<>();
+    private final List<Runnable> orderUpdateListeners = new CopyOnWriteArrayList<>();
     private final Map<Long, String> tokenToSymbol = new ConcurrentHashMap<>();
     private final Set<Long> subscribedTokens = ConcurrentHashMap.newKeySet();
     private final Map<String, CachedSpotPrice> spotCache = new ConcurrentHashMap<>();
@@ -81,6 +82,8 @@ public class KiteBrokerAdapter implements BrokerAdapter {
     private volatile String userId;
     private volatile Instant expiresAt;
     private volatile boolean connected;
+    private volatile List<BrokerPosition> lastFetchedPositions = List.of();
+    private volatile List<BrokerOrder> lastFetchedOpenOrders = List.of();
 
     public KiteBrokerAdapter(
             DefaultInstrumentCatalog catalog,
@@ -226,6 +229,24 @@ public class KiteBrokerAdapter implements BrokerAdapter {
         this.userId = null;
         this.expiresAt = null;
         this.connected = false;
+        this.lastFetchedPositions = List.of();
+        this.lastFetchedOpenOrders = List.of();
+    }
+
+    public void addOrderUpdateListener(Runnable listener) {
+        if (listener != null) {
+            orderUpdateListeners.add(listener);
+        }
+    }
+
+    void notifyOrderUpdateListeners() {
+        for (Runnable listener : orderUpdateListeners) {
+            try {
+                listener.run();
+            } catch (RuntimeException ex) {
+                log.warn("Order update listener error: {}", ex.getMessage());
+            }
+        }
     }
 
     public String getUserId() {
@@ -360,13 +381,15 @@ public class KiteBrokerAdapter implements BrokerAdapter {
                     managed.add(bp);
                 }
             }
-            return managed;
+            List<BrokerPosition> snapshot = List.copyOf(managed);
+            this.lastFetchedPositions = snapshot;
+            return snapshot;
         } catch (KiteException e) {
             log.warn("Kite getPositions error {}: {}", e.code, e.message);
-            return List.of();
+            return lastFetchedPositions;
         } catch (Exception e) {
             log.error("Failed to fetch Kite positions", e);
-            return List.of();
+            return lastFetchedPositions;
         }
     }
 
@@ -390,6 +413,9 @@ public class KiteBrokerAdapter implements BrokerAdapter {
                         || (!"NRML".equals(o.product) && !"MIS".equals(o.product))) {
                     continue;
                 }
+                if (catalog.findBySymbol(o.tradingSymbol).isEmpty()) {
+                    resolveInstrument(o.tradingSymbol, o.exchange, 0L);
+                }
                 open.add(new BrokerOrder(
                         o.orderId,
                         o.tradingSymbol,
@@ -405,13 +431,15 @@ public class KiteBrokerAdapter implements BrokerAdapter {
                         o.orderTimestamp != null ? o.orderTimestamp.toInstant() : clock.instant()
                 ));
             }
-            return open;
+            List<BrokerOrder> snapshot = List.copyOf(open);
+            this.lastFetchedOpenOrders = snapshot;
+            return snapshot;
         } catch (KiteException e) {
             log.warn("Kite getOrders error {}: {}", e.code, e.message);
-            return List.of();
+            return lastFetchedOpenOrders;
         } catch (Exception e) {
             log.error("Failed to fetch Kite orders", e);
-            return List.of();
+            return lastFetchedOpenOrders;
         }
     }
 
@@ -549,6 +577,8 @@ public class KiteBrokerAdapter implements BrokerAdapter {
             log.warn("Kite Connect session expired; clearing persisted session");
             sessionRepository.deleteAll();
             this.connected = false;
+            this.lastFetchedPositions = List.of();
+            this.lastFetchedOpenOrders = List.of();
         });
     }
 
@@ -659,6 +689,7 @@ public class KiteBrokerAdapter implements BrokerAdapter {
         ticker.setOnOrderUpdateListener(order -> {
             if (order != null) {
                 log.info("Kite order update: {} {} status={}", order.orderId, order.tradingSymbol, order.status);
+                Thread.ofVirtual().name("kite-order-sync").start(this::notifyOrderUpdateListeners);
             }
         });
 

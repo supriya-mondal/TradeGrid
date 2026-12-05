@@ -107,6 +107,27 @@ export function PaperSeedModal({ open, onClose, onUpdated }: PaperSeedModalProps
     }
   };
 
+  const seedRestingBrokerOrder = async () => {
+    setSubmitting(true);
+    try {
+      await fetch('/api/v1/paper/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tradingSymbol: 'NIFTY26000CE',
+          product: 'NRML',
+          side: 'SELL',
+          lots: 5,
+          limitPrice: 250.0,
+        }),
+      });
+      onUpdated();
+      onClose();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleCustomSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
@@ -176,7 +197,7 @@ export function PaperSeedModal({ open, onClose, onUpdated }: PaperSeedModalProps
       </div>
 
       <div className="kite-dialog-body">
-        <div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
           <button
             type="button"
             className="btn btn-blue"
@@ -185,6 +206,14 @@ export function PaperSeedModal({ open, onClose, onUpdated }: PaperSeedModalProps
             autoFocus
           >
             Load 30L NIFTY 26000 CE Short + 30L 27000 CE Long
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={submitting}
+            onClick={seedRestingBrokerOrder}
+          >
+            Seed Resting Broker Order (SELL 5L 26000CE @ ₹250)
           </button>
         </div>
 

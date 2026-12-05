@@ -2,11 +2,13 @@ package com.tradegrid.mtm;
 
 import com.tradegrid.audit.AuditService;
 import com.tradegrid.broker.BrokerRouter;
+import com.tradegrid.broker.kite.KiteBrokerAdapter;
 import com.tradegrid.config.TradeGridConstants;
 import com.tradegrid.config.TradeGridProperties;
 import com.tradegrid.domain.AuditSeverity;
 import com.tradegrid.domain.BrokerPosition;
 import com.tradegrid.domain.Exchange;
+import com.tradegrid.domain.ExecutionMode;
 import com.tradegrid.domain.Instrument;
 import com.tradegrid.domain.ManagedPosition;
 import com.tradegrid.domain.OrderBookSnapshot;
@@ -15,6 +17,7 @@ import com.tradegrid.domain.ProductType;
 import com.tradegrid.domain.ScopeFilter;
 import com.tradegrid.domain.SessionStatus;
 import jakarta.annotation.PostConstruct;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -39,6 +42,7 @@ public class RealMtmEngine {
 
     private final Clock clock;
     private final BrokerRouter brokerRouter;
+    private final KiteBrokerAdapter kiteBrokerAdapter;
     private final DepthSweepCalculator depthSweepCalculator;
     private final ScopeFilter scopeFilter;
     private final AuditService auditService;
@@ -58,8 +62,22 @@ public class RealMtmEngine {
             AuditService auditService,
             TradeGridProperties properties
     ) {
+        this(clock, brokerRouter, null, depthSweepCalculator, scopeFilter, auditService, properties);
+    }
+
+    @Autowired
+    public RealMtmEngine(
+            Clock clock,
+            BrokerRouter brokerRouter,
+            KiteBrokerAdapter kiteBrokerAdapter,
+            DepthSweepCalculator depthSweepCalculator,
+            ScopeFilter scopeFilter,
+            AuditService auditService,
+            TradeGridProperties properties
+    ) {
         this.clock = clock;
         this.brokerRouter = brokerRouter;
+        this.kiteBrokerAdapter = kiteBrokerAdapter;
         this.depthSweepCalculator = depthSweepCalculator;
         this.scopeFilter = scopeFilter;
         this.auditService = auditService;
@@ -71,6 +89,24 @@ public class RealMtmEngine {
     @PostConstruct
     public void init() {
         brokerRouter.registerDepthListener(this::onDepthUpdate);
+        if (kiteBrokerAdapter != null) {
+            kiteBrokerAdapter.addOrderUpdateListener(() -> {
+                if (brokerRouter.getMode() == ExecutionMode.LIVE && brokerRouter.isKiteConnected()) {
+                    refreshPositions();
+                }
+            });
+        }
+    }
+
+    @Scheduled(fixedDelayString = "${tradegrid.mtm.live-position-sync-ms:5000}")
+    public void syncLiveBrokerPositions() {
+        if (brokerRouter.getMode() == ExecutionMode.LIVE && brokerRouter.isKiteConnected()) {
+            try {
+                refreshPositions();
+            } catch (RuntimeException ignored) {
+                // Transient Kite errors must not disrupt scheduled sync
+            }
+        }
     }
 
     public void onDepthUpdate(OrderBookSnapshot snapshot) {

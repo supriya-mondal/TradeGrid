@@ -226,6 +226,50 @@ export interface InstrumentQuote {
   source: string;
 }
 
+export type ActivePage = 'POSITIONS' | 'ORDERS';
+
+export interface OrderDepthRow {
+  price: number;
+  quantity: number;
+  lots: number;
+  orders: number;
+}
+
+export interface OpenOrderDepthView {
+  orderId: string;
+  tradingSymbol: string;
+  exchange: 'NFO' | 'BFO';
+  product: 'NRML' | 'MIS';
+  side: 'BUY' | 'SELL';
+  orderType: string;
+  price: number;
+  quantity: number;
+  filledQty: number;
+  remainingQty: number;
+  lotSize: number;
+  lots: number;
+  underlying: string | null;
+  strike: number | null;
+  expiry: string | null;
+  optionType: 'CE' | 'PE' | null;
+  tickSize: number;
+  maxLotsPerOrder: number;
+  status: string;
+  statusMessage: string | null;
+  placedAt: string;
+  source: 'BUCKET' | 'BROKER';
+  bucketId: string | null;
+  waveLegId: string | null;
+  bids: OrderDepthRow[];
+  asks: OrderDepthRow[];
+  totalBidLots: number;
+  totalAskLots: number;
+  bestBid: number | null;
+  bestAsk: number | null;
+  ltp: number | null;
+  lastTickAt: string | null;
+}
+
 export interface FeedHealthStatus {
   healthy: boolean;
   status: 'LIVE' | 'FEED_STALE';

@@ -7,13 +7,11 @@ interface BrokerStatusResponse {
   configured: boolean;
   userId: string;
   expiresAt: string;
-  callbackPath: string;
 }
 
 interface LoginUrlResponse {
   configured: boolean;
   loginUrl: string;
-  callbackPath: string;
 }
 
 interface KiteAuthModalProps {
@@ -119,27 +117,14 @@ export function KiteAuthModal({ open, onClose, onUpdated }: KiteAuthModalProps) 
 
         {status && !status.configured && (
           <div className="kite-banner warn">
-            <div>
-              <strong>Broker API credentials not configured.</strong>
-              <div style={{ marginTop: 4 }}>
-                Set <code>KITE_API_KEY</code> and <code>KITE_API_SECRET</code> environment variables and
-                register callback URL <code>http://localhost:8080{status.callbackPath}</code> in your broker
-                developer console.
-              </div>
-            </div>
+            <strong>Broker login is currently unavailable.</strong>
           </div>
         )}
 
         {status && status.configured && !status.kiteConnected && (
-          <>
-            <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-              Sign in with your broker account. Your daily access token is encrypted (AES-256-GCM) in SQLite
-              and expires automatically at midnight IST.
-            </div>
-            <div className="summary-sub">
-              Callback URL: <code>http://localhost:8080{status.callbackPath}</code>
-            </div>
-          </>
+          <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+            Sign in with your broker account. Your daily session expires automatically at midnight IST.
+          </div>
         )}
 
         {status && status.kiteConnected && (

@@ -12,7 +12,9 @@ import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 @Component
 public class StartupReconciler {
@@ -53,6 +55,16 @@ public class StartupReconciler {
 
         realMtmEngine.refreshPositions();
         List<BrokerOrder> openOrders = brokerRouter.activeAdapter().fetchOpenOrders();
+        if (!openOrders.isEmpty()) {
+            Set<Long> orderTokens = new LinkedHashSet<>();
+            for (BrokerOrder order : openOrders) {
+                brokerRouter.activeAdapter().findInstrument(order.tradingSymbol())
+                        .ifPresent(inst -> orderTokens.add(inst.token()));
+            }
+            if (!orderTokens.isEmpty()) {
+                brokerRouter.activeAdapter().subscribeDepth(orderTokens);
+            }
+        }
 
         boolean hadActiveAutomation = sessionStateRepository.get(KEY_HAD_ACTIVE_AUTOMATION)
                 .map(Boolean::parseBoolean)

@@ -53,6 +53,15 @@ public class ExitController {
         return safeExitOrchestrator.triggerSafeExit(mode, sequenceMode, batchLots);
     }
 
+    @PostMapping("/exit/position/{tradingSymbol}")
+    public SafeExitRunSnapshot exitSinglePosition(
+            @PathVariable String tradingSymbol,
+            @RequestBody(required = false) ExitAllRequest request
+    ) {
+        ExitMode mode = request != null ? request.mode() : ExitMode.GRACEFUL;
+        return safeExitOrchestrator.triggerSinglePositionExit(tradingSymbol, mode);
+    }
+
     @GetMapping("/exit/latest")
     public ResponseEntity<SafeExitRunSnapshot> latestExit() {
         SafeExitRunSnapshot latest = safeExitOrchestrator.getLatestRun();

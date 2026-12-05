@@ -1,4 +1,4 @@
-import { Fragment, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { formatPrice, formatSignedInr } from '../format';
 import type { ManagedPosition, RiskStatusSnapshot } from '../types';
 
@@ -8,10 +8,13 @@ interface PositionsTableProps {
   totalRealMtm: number;
   totalRealizedPnl: number;
   isPaperMode: boolean;
+  exitActive: boolean;
   riskStatus: RiskStatusSnapshot | null;
   onToggleExclude: (symbol: string, excluded: boolean, allowNakedOverride?: boolean) => Promise<void>;
   onAutoLockHedge: (symbol: string) => Promise<void>;
   onClearPaperHistory: () => Promise<void>;
+  onSyncPositions: () => Promise<void>;
+  onExitPosition: (symbol: string) => Promise<void>;
 }
 
 type PositionTab = 'OPEN' | 'CLOSED';
@@ -22,13 +25,37 @@ export function PositionsTable({
   totalRealMtm,
   totalRealizedPnl,
   isPaperMode,
+  exitActive,
   riskStatus,
   onToggleExclude,
   onAutoLockHedge,
   onClearPaperHistory,
+  onSyncPositions,
+  onExitPosition,
 }: PositionsTableProps) {
   const [activeTab, setActiveTab] = useState<PositionTab>('OPEN');
   const [clearing, setClearing] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [confirmExitSymbol, setConfirmExitSymbol] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (exitActive) {
+      setConfirmExitSymbol(null);
+      return;
+    }
+    if (confirmExitSymbol && !positions.some((p) => p.tradingSymbol === confirmExitSymbol)) {
+      setConfirmExitSymbol(null);
+    }
+  }, [exitActive, confirmExitSymbol, positions]);
+
+  const handleSync = async () => {
+    setSyncing(true);
+    try {
+      await onSyncPositions();
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const excludedMap = riskStatus?.excludedSymbols ?? {};
   const overrideMap = riskStatus?.allowNakedOverrides ?? {};
@@ -71,6 +98,16 @@ export function PositionsTable({
           >
             Closed ({closedPositions.length})
           </button>
+          <button
+            type="button"
+            className="btn"
+            style={{ fontSize: 11, padding: '2px 8px' }}
+            disabled={syncing}
+            onClick={handleSync}
+            title="Sync latest positions from broker"
+          >
+            {syncing ? 'Syncing...' : 'Sync'}
+          </button>
           {isPaperMode && hasPaperTrades && (
             <button
               type="button"
@@ -101,6 +138,7 @@ export function PositionsTable({
                   <th className="num-col">Real Price</th>
                   <th className="num-col">Real P&amp;L</th>
                   <th>Status</th>
+                  <th>Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -156,11 +194,47 @@ export function PositionsTable({
                           {showNoAsk && <span className="status-tag danger">NO ASK</span>}
                           {!hasFlag && <span className="summary-sub">OK</span>}
                         </td>
+                        <td>
+                          {confirmExitSymbol === pos.tradingSymbol ? (
+                            <div style={{ display: 'inline-flex', gap: 4 }}>
+                              <button
+                                type="button"
+                                className="btn btn-danger"
+                                style={{ fontSize: 11, padding: '2px 7px' }}
+                                disabled={exitActive}
+                                onClick={() => {
+                                  setConfirmExitSymbol(null);
+                                  void onExitPosition(pos.tradingSymbol);
+                                }}
+                              >
+                                Confirm Exit
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                style={{ fontSize: 11, padding: '2px 7px' }}
+                                onClick={() => setConfirmExitSymbol(null)}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-danger"
+                              style={{ fontSize: 11, padding: '2px 8px' }}
+                              disabled={exitActive}
+                              onClick={() => setConfirmExitSymbol(pos.tradingSymbol)}
+                            >
+                              Exit
+                            </button>
+                          )}
+                        </td>
                       </tr>
 
                       {isExcluded && unexcludedHedges.length > 0 && (
                         <tr className="hedge-warning-row">
-                          <td colSpan={8}>
+                          <td colSpan={9}>
                             <div className="hedge-warning-box">
                               <span>
                                 <strong>Margin Safety Guard:</strong> Matching Long hedge(s){' '}
@@ -200,6 +274,7 @@ export function PositionsTable({
                     Total Realizable MTM
                   </td>
                   <td className={`num-col num ${totalClass}`}>{formatSignedInr(totalRealMtm)}</td>
+                  <td />
                   <td />
                 </tr>
               </tfoot>

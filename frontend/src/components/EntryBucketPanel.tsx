@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { formatPrice } from '../format';
 import type {
   BucketBarrierMode,
@@ -7,11 +7,13 @@ import type {
   Instrument,
   InstrumentChainResponse,
   InstrumentQuote,
+  ManagedPosition,
   UnderlyingInfo,
 } from '../types';
 
 interface EntryBucketPanelProps {
   buckets: EntryBucketSnapshot[];
+  openPositions: ManagedPosition[];
   onUpdated: () => void;
 }
 
@@ -45,8 +47,11 @@ const DEFAULT_LEGS: DraftLeg[] = [
 
 export const EntryBucketPanel = memo(function EntryBucketPanel({
   buckets,
+  openPositions,
   onUpdated,
 }: EntryBucketPanelProps) {
+  const dupDialogRef = useRef<HTMLDialogElement>(null);
+  const [duplicateNotice, setDuplicateNotice] = useState<string[] | null>(null);
   const [builderOpen, setBuilderOpen] = useState(false);
   const [underlyings, setUnderlyings] = useState<UnderlyingInfo[]>([]);
   const [selectedUnderlying, setSelectedUnderlying] = useState('NIFTY');
@@ -225,6 +230,43 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
 
   const chainInstruments: Instrument[] = chain?.instruments ?? [];
 
+  useEffect(() => {
+    const dialog = dupDialogRef.current;
+    if (!dialog) return;
+    if (duplicateNotice && duplicateNotice.length > 0 && !dialog.open) {
+      dialog.showModal();
+    } else if ((!duplicateNotice || duplicateNotice.length === 0) && dialog.open) {
+      dialog.close();
+    }
+  }, [duplicateNotice]);
+
+  const findDuplicateWarnings = (candidateLegs: DraftLeg[]): string[] => {
+    const warnings: string[] = [];
+    for (const leg of candidateLegs) {
+      const match = openPositions.find(
+        (pos) =>
+          pos.netQty !== 0 &&
+          pos.tradingSymbol === leg.tradingSymbol &&
+          ((leg.side === 'BUY' && pos.netQty > 0) || (leg.side === 'SELL' && pos.netQty < 0)),
+      );
+      if (match) {
+        const actionWord = leg.side === 'BUY' ? 'bought' : 'sold';
+        const sign = match.netQty > 0 ? '+' : '';
+        warnings.push(
+          `${leg.tradingSymbol} is already ${actionWord} and open in your live positions (${sign}${match.netQty} qty / ${match.lots}L).`,
+        );
+      }
+    }
+    return Array.from(new Set(warnings));
+  };
+
+  const warnIfDuplicates = (candidateLegs: DraftLeg[]) => {
+    const warnings = findDuplicateWarnings(candidateLegs);
+    if (warnings.length > 0) {
+      setDuplicateNotice(warnings);
+    }
+  };
+
   const addLeg = () => {
     const atmStrike = chain?.atmStrike;
     const defaultInst =
@@ -232,17 +274,16 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
         ? chainInstruments.find((i) => i.strike === atmStrike && i.optionType === 'CE')
         : undefined) ?? chainInstruments[0];
     const fallbackSym = defaultInst?.tradingSymbol ?? 'NIFTY25500PE';
-    setLegs((prev) => [
-      ...prev,
-      {
-        id: `leg-${Date.now()}`,
-        tradingSymbol: fallbackSym,
-        product: 'NRML',
-        side: 'BUY',
-        lots: 5,
-        desiredLimitPrice: '50.00',
-      },
-    ]);
+    const nextLeg: DraftLeg = {
+      id: `leg-${Date.now()}`,
+      tradingSymbol: fallbackSym,
+      product: 'NRML',
+      side: 'BUY',
+      lots: 5,
+      desiredLimitPrice: '50.00',
+    };
+    setLegs((prev) => [...prev, nextLeg]);
+    warnIfDuplicates([nextLeg]);
   };
 
   const removeLeg = (id: string) => {
@@ -253,6 +294,12 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
     setLegs((prev) => prev.map((l) => (l.id === id ? { ...l, [key]: value } : l)));
   };
 
+  const handleLegSideToggle = (leg: DraftLeg) => {
+    const nextSide: 'BUY' | 'SELL' = leg.side === 'BUY' ? 'SELL' : 'BUY';
+    updateLeg(leg.id, 'side', nextSide);
+    warnIfDuplicates([{ ...leg, side: nextSide }]);
+  };
+
   const applyQuotePriceForLeg = (legId: string, side: 'BUY' | 'SELL', quote: InstrumentQuote | undefined) => {
     if (!quote) return;
     const price = side === 'BUY' ? (quote.bestAsk ?? quote.ltp) : (quote.bestBid ?? quote.ltp);
@@ -261,11 +308,12 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
     }
   };
 
-  const handleLegSymbolChange = async (legId: string, nextSymbol: string, side: 'BUY' | 'SELL') => {
-    updateLeg(legId, 'tradingSymbol', nextSymbol);
+  const handleLegSymbolChange = async (leg: DraftLeg, nextSymbol: string) => {
+    updateLeg(leg.id, 'tradingSymbol', nextSymbol);
+    warnIfDuplicates([{ ...leg, tradingSymbol: nextSymbol }]);
     const existing = quotesBySymbol[nextSymbol];
     if (existing) {
-      applyQuotePriceForLeg(legId, side, existing);
+      applyQuotePriceForLeg(leg.id, leg.side, existing);
       return;
     }
     try {
@@ -275,7 +323,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
       if (items.length > 0) {
         const q = items[0];
         setQuotesBySymbol((prev) => ({ ...prev, [q.tradingSymbol]: q }));
-        applyQuotePriceForLeg(legId, side, q);
+        applyQuotePriceForLeg(leg.id, leg.side, q);
       }
     } catch {
       // ignore quote lookup errors
@@ -293,6 +341,17 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
       setAtmInput('26000');
     }
     setLegs(DEFAULT_LEGS);
+    warnIfDuplicates(DEFAULT_LEGS);
+  };
+
+  const handleToggleBuilder = () => {
+    setBuilderOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        warnIfDuplicates(legs);
+      }
+      return next;
+    });
   };
 
   const handleSubmitBucket = async () => {
@@ -378,7 +437,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
           <button
             type="button"
             className={`btn ${builderOpen ? '' : 'btn-blue'}`}
-            onClick={() => setBuilderOpen((o) => !o)}
+            onClick={handleToggleBuilder}
           >
             {builderOpen ? 'Close Basket' : '+ New Basket'}
           </button>
@@ -463,7 +522,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
                     type="button"
                     className={`side-pill ${isBuy ? 'buy' : 'sell'}`}
                     title="Click to toggle Buy / Sell"
-                    onClick={() => updateLeg(leg.id, 'side', isBuy ? 'SELL' : 'BUY')}
+                    onClick={() => handleLegSideToggle(leg)}
                   >
                     {isBuy ? 'B' : 'S'}
                   </button>
@@ -472,7 +531,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
                     className="basket-symbol-select"
                     aria-label="Leg Instrument"
                     value={leg.tradingSymbol}
-                    onChange={(e) => handleLegSymbolChange(leg.id, e.target.value, leg.side)}
+                    onChange={(e) => handleLegSymbolChange(leg, e.target.value)}
                   >
                     {!hasCurrentInChain && (
                       <option value={leg.tradingSymbol}>{leg.tradingSymbol}</option>
@@ -730,6 +789,51 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
           })}
         </div>
       )}
+
+      <dialog
+        ref={dupDialogRef}
+        aria-labelledby="duplicate-trade-title"
+        onClose={() => setDuplicateNotice(null)}
+      >
+        <div className="kite-dialog-header orange">
+          <h1 id="duplicate-trade-title">Duplicate Trade Notice</h1>
+          <button
+            type="button"
+            className="kite-dialog-close"
+            onClick={() => setDuplicateNotice(null)}
+            aria-label="Close"
+          >
+            ×
+          </button>
+        </div>
+
+        <div className="kite-dialog-body">
+          <div className="kite-banner warn" role="status">
+            <div>
+              <strong>Same strike &amp; side already open in live positions:</strong>
+              <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
+                {(duplicateNotice ?? []).map((msg) => (
+                  <li key={msg}>{msg}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+          <div className="summary-sub">
+            No automatic action has been taken. You may keep or adjust this leg before placing your basket.
+          </div>
+        </div>
+
+        <div className="kite-dialog-footer">
+          <button
+            type="button"
+            className="btn btn-orange"
+            autoFocus
+            onClick={() => setDuplicateNotice(null)}
+          >
+            OK
+          </button>
+        </div>
+      </dialog>
     </section>
   );
 });

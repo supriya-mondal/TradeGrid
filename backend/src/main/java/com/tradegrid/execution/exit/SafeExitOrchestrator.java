@@ -146,6 +146,126 @@ public class SafeExitOrchestrator {
         return initial;
     }
 
+    public synchronized SafeExitRunSnapshot triggerSinglePositionExit(
+            String tradingSymbol,
+            ExitMode requestedMode
+    ) {
+        if (tradingSymbol == null || tradingSymbol.isBlank()) {
+            throw new IllegalArgumentException("tradingSymbol is required");
+        }
+        SafeExitRunSnapshot current = latestRun.get();
+        if (current != null && isRunningState(current.state())) {
+            return current;
+        }
+
+        ChaserConfig config = chaserService.getConfig();
+        ExitMode exitMode = requestedMode != null ? requestedMode : ExitMode.GRACEFUL;
+        MtmSnapshot mtmBefore = realMtmEngine.evaluateSnapshot();
+        String runId = "EXIT-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        SafeExitRunSnapshot initial = new SafeExitRunSnapshot(
+                runId,
+                exitMode,
+                ExitSequenceMode.ALL_SHORTS_THEN_ALL_LONGS,
+                config.defaultBatchLots(),
+                SafeExitState.CANCELLING_OPEN_ORDERS,
+                mtmBefore.totalRealMtm(),
+                0,
+                0,
+                0,
+                0,
+                List.of(),
+                List.of(),
+                "Initiating Single-Leg Exit for " + tradingSymbol + " (" + exitMode + ")",
+                clock.instant(),
+                null
+        );
+        publish(initial);
+
+        Thread.ofVirtual().name("safe-exit-" + runId)
+                .start(() -> executeSinglePositionRun(initial, tradingSymbol.trim()));
+        return initial;
+    }
+
+    public SafeExitRunSnapshot executeSinglePositionRun(SafeExitRunSnapshot initial, String tradingSymbol) {
+        BrokerAdapter broker = brokerRouter.activeAdapter();
+        SafeExitRunSnapshot state = initial;
+
+        auditService.log(
+                AuditSeverity.WARN,
+                "SAFE_EXIT",
+                "Single-leg Safe Exit " + state.runId() + " started for " + tradingSymbol
+                        + " (" + state.exitMode() + "), Decision Real MTM: ₹" + state.decisionRealMtm()
+        );
+
+        state = updateState(state, SafeExitState.CANCELLING_OPEN_ORDERS,
+                "Cancelling open working orders for " + tradingSymbol + "...");
+        cancelOpenWorkingOrdersForSymbol(broker, tradingSymbol);
+
+        state = updateState(state, SafeExitState.RECONCILING_POSITIONS,
+                "Reconciling net broker position for " + tradingSymbol + "...");
+        BrokerPosition target = broker.fetchOpenPositions().stream()
+                .filter(scopeFilter::isManagedPosition)
+                .filter(p -> tradingSymbol.equalsIgnoreCase(p.tradingSymbol()) && p.netQty() != 0)
+                .findFirst()
+                .orElse(null);
+
+        if (target == null) {
+            realMtmEngine.refreshPositions();
+            return finishRun(state, SafeExitState.COMPLETED, List.of(),
+                    "Position " + tradingSymbol + " is already flat.");
+        }
+
+        boolean isShort = target.netQty() < 0;
+        state = new SafeExitRunSnapshot(
+                state.runId(),
+                state.exitMode(),
+                state.sequenceMode(),
+                state.batchLots(),
+                isShort ? SafeExitState.CLOSING_SHORTS : SafeExitState.CLOSING_LONGS,
+                state.decisionRealMtm(),
+                isShort ? 1 : 0,
+                0,
+                isShort ? 0 : 1,
+                0,
+                List.of(),
+                List.of(),
+                "Closing " + (isShort ? "Short" : "Long") + " leg " + target.tradingSymbol() + "...",
+                state.startedAt(),
+                null
+        );
+        publish(state);
+
+        int remaining = Math.abs(target.netQty());
+        int maxOrderQty = TradeGridConstants.maxOrderQty(
+                target.instrument().lotSize(),
+                target.instrument().freezeQty()
+        );
+        ChaserProfile profile = isShort ? ChaserProfile.SHORT_EXIT : ChaserProfile.LONG_EXIT;
+        while (remaining > 0) {
+            int sliceQty = Math.min(remaining, maxOrderQty);
+            ChaserTask task = chaserService.createTask(
+                    state.runId(),
+                    target.instrument(),
+                    ProductType.valueOf(target.product()),
+                    profile,
+                    state.exitMode(),
+                    sliceQty,
+                    broker
+            );
+            SafeExitRunSnapshot currentRef = state;
+            ChaserTaskSnapshot res = chaserService.runToCompletion(task, () -> publish(withChasers(currentRef)));
+            if (isShort && res.status() != ChaserStatus.FILLED) {
+                return haltStuckShorts(state, List.of(target.tradingSymbol()));
+            }
+            remaining -= sliceQty;
+        }
+
+        state = withCounts(state, isShort ? 1 : 0, isShort ? 0 : 1);
+        realMtmEngine.refreshPositions();
+        return finishRun(state, SafeExitState.COMPLETED, List.of(),
+                "Single-leg Safe Exit completed for " + target.tradingSymbol() + ".");
+    }
+
     public SafeExitRunSnapshot executeRun(SafeExitRunSnapshot initial) {
         String runId = initial.runId();
         BrokerAdapter broker = brokerRouter.activeAdapter();
@@ -433,6 +553,39 @@ public class SafeExitOrchestrator {
         }
 
         // Bounded poll for terminal cancel confirmation
+        long deadline = System.currentTimeMillis() + 2000L;
+        while (System.currentTimeMillis() < deadline && !cancelledIds.isEmpty()) {
+            boolean allTerminal = cancelledIds.stream().allMatch(id ->
+                    broker.fetchOrder(id)
+                            .map(o -> o.status() != OrderStatus.OPEN)
+                            .orElse(true)
+            );
+            if (allTerminal) {
+                break;
+            }
+            try {
+                Thread.sleep(50L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+    }
+
+    private void cancelOpenWorkingOrdersForSymbol(BrokerAdapter broker, String tradingSymbol) {
+        List<BrokerOrder> openOrders = broker.fetchOpenOrders();
+        if (openOrders.isEmpty()) {
+            return;
+        }
+        List<String> cancelledIds = new ArrayList<>();
+        for (BrokerOrder order : openOrders) {
+            if (tradingSymbol.equalsIgnoreCase(order.tradingSymbol())) {
+                broker.cancelOrder(order.orderId());
+                cancelledIds.add(order.orderId());
+                auditService.log(AuditSeverity.INFO, "SAFE_EXIT",
+                        "Cancelled working order " + order.orderId() + " (" + order.tradingSymbol() + ")");
+            }
+        }
         long deadline = System.currentTimeMillis() + 2000L;
         while (System.currentTimeMillis() < deadline && !cancelledIds.isEmpty()) {
             boolean allTerminal = cancelledIds.stream().allMatch(id ->

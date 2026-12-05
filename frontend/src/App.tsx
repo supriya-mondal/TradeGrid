@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChaserSettingsDrawer } from './components/ChaserSettingsDrawer';
 import { EntryBucketPanel } from './components/EntryBucketPanel';
 import { FeedStaleBanner } from './components/FeedStaleBanner';
@@ -6,6 +6,7 @@ import { IndexTickerStrip } from './components/IndexTickerStrip';
 import { KiteAuthModal } from './components/KiteAuthModal';
 import { KpiStrip } from './components/KpiStrip';
 import { LiveStatusLog } from './components/LiveStatusLog';
+import { OrdersPage } from './components/OrdersPage';
 import { PaperSeedModal } from './components/PaperSeedModal';
 import { PositionsTable } from './components/PositionsTable';
 import { RecoveryBanner } from './components/RecoveryBanner';
@@ -13,7 +14,7 @@ import { RiskControlBar } from './components/RiskControlBar';
 import { SafeExitProgressBanner } from './components/SafeExitProgressBanner';
 import { StuckShortAlarmModal } from './components/StuckShortAlarmModal';
 import { TopBar } from './components/TopBar';
-import type { ChaserConfig, ExitSequenceMode } from './types';
+import type { ActivePage, ChaserConfig, ExitSequenceMode, OpenOrderDepthView } from './types';
 import { useTradeStream } from './useTradeStream';
 
 interface AuthNotice {
@@ -27,6 +28,8 @@ export default function App() {
   const [kiteModalOpen, setKiteModalOpen] = useState(false);
   const [paperModalOpen, setPaperModalOpen] = useState(false);
   const [chaserSettingsOpen, setChaserSettingsOpen] = useState(false);
+  const [activePage, setActivePage] = useState<ActivePage>('POSITIONS');
+  const [openOrders, setOpenOrders] = useState<OpenOrderDepthView[]>([]);
   const [sequenceMode, setSequenceMode] = useState<ExitSequenceMode>('ALL_SHORTS_THEN_ALL_LONGS');
   const [batchLots, setBatchLots] = useState(5);
   const [oneClickExit, setOneClickExit] = useState(false);
@@ -51,6 +54,53 @@ export default function App() {
       })
       .catch(() => {});
   }, []);
+
+  const ordersSyncInFlight = useRef(false);
+
+  const fetchOpenOrders = useCallback(async () => {
+    if (ordersSyncInFlight.current) return;
+    ordersSyncInFlight.current = true;
+    try {
+      const res = await fetch('/api/v1/orders/open');
+      if (!res.ok) return;
+      const data: OpenOrderDepthView[] = await res.json();
+      setOpenOrders(Array.isArray(data) ? data : []);
+    } catch {
+      // ignore transient errors
+    } finally {
+      ordersSyncInFlight.current = false;
+    }
+  }, []);
+
+  // Sync on initial load, reload, WS reconnect, mode/auth change, or bucket/exit updates
+  useEffect(() => {
+    void fetchOpenOrders();
+  }, [fetchOpenOrders, wsConnected, mtm?.mode, mtm?.kiteConnected, buckets, safeExitRun]);
+
+  // Immediate sync when opening the Orders page + periodic polling
+  useEffect(() => {
+    void fetchOpenOrders();
+    const intervalMs = activePage === 'ORDERS' ? 2000 : 5000;
+    const timer = window.setInterval(() => {
+      void fetchOpenOrders();
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [activePage, fetchOpenOrders]);
+
+  // Immediate sync when returning to the browser tab (e.g. after placing/cancelling on Kite app)
+  useEffect(() => {
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchOpenOrders();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [fetchOpenOrders]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -110,6 +160,7 @@ export default function App() {
       body: JSON.stringify({ mode }),
     });
     refresh();
+    void fetchOpenOrders();
   };
 
   const handleExitAll = async () => {
@@ -177,6 +228,20 @@ export default function App() {
     refresh();
   };
 
+  const handleSyncPositions = async () => {
+    await fetch('/api/v1/dashboard/refresh', { method: 'POST' });
+    await Promise.all([refresh(), fetchOpenOrders()]);
+  };
+
+  const handleExitPosition = async (symbol: string) => {
+    await fetch(`/api/v1/exit/position/${encodeURIComponent(symbol)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'GRACEFUL' }),
+    });
+    refresh();
+  };
+
   const hasOpenPositions = (mtm?.positions ?? []).some((p) => p.netQty !== 0);
   const exitActive = Boolean(
     safeExitRun &&
@@ -191,10 +256,13 @@ export default function App() {
         mtm={mtm}
         wsConnected={wsConnected}
         theme={theme}
+        activePage={activePage}
+        openOrdersCount={openOrders.length}
         sequenceMode={sequenceMode}
         hasOpenPositions={hasOpenPositions}
         exitActive={exitActive}
         oneClickExit={oneClickExit}
+        onSelectPage={setActivePage}
         onChangeSequenceMode={setSequenceMode}
         onToggleOneClickExit={setOneClickExit}
         onTriggerSafeExit={handleExitAll}
@@ -231,26 +299,47 @@ export default function App() {
 
         <SafeExitProgressBanner run={safeExitRun} onAggressiveFill={handleAggressiveFill} />
 
-        <RiskControlBar riskStatus={riskStatus} onUpdated={refresh} />
-
-        <EntryBucketPanel buckets={buckets} onUpdated={refresh} />
-
-        <KpiStrip mtm={mtm} riskStatus={riskStatus} />
-
-        <main className="kite-workspace">
-          <PositionsTable
-            positions={mtm?.positions ?? []}
-            closedPositions={mtm?.closedPositions ?? []}
-            totalRealMtm={mtm?.totalRealMtm ?? 0}
-            totalRealizedPnl={mtm?.totalRealizedPnl ?? 0}
-            isPaperMode={(mtm?.mode ?? 'PAPER') === 'PAPER'}
-            riskStatus={riskStatus}
-            onToggleExclude={handleToggleExclude}
-            onAutoLockHedge={handleAutoLockHedge}
-            onClearPaperHistory={handleClearPaperHistory}
+        {activePage === 'ORDERS' ? (
+          <OrdersPage
+            orders={openOrders}
+            buckets={buckets}
+            openPositions={mtm?.positions ?? []}
+            onRefresh={async () => {
+              await fetchOpenOrders();
+              refresh();
+            }}
           />
-          <LiveStatusLog events={auditEvents} onClearAll={handleClearAuditLogs} />
-        </main>
+        ) : (
+          <>
+            <RiskControlBar riskStatus={riskStatus} onUpdated={refresh} />
+
+            <EntryBucketPanel
+              buckets={buckets}
+              openPositions={mtm?.positions ?? []}
+              onUpdated={refresh}
+            />
+
+            <KpiStrip mtm={mtm} riskStatus={riskStatus} />
+
+            <main className="kite-workspace">
+              <PositionsTable
+                positions={mtm?.positions ?? []}
+                closedPositions={mtm?.closedPositions ?? []}
+                totalRealMtm={mtm?.totalRealMtm ?? 0}
+                totalRealizedPnl={mtm?.totalRealizedPnl ?? 0}
+                isPaperMode={(mtm?.mode ?? 'PAPER') === 'PAPER'}
+                exitActive={exitActive}
+                riskStatus={riskStatus}
+                onToggleExclude={handleToggleExclude}
+                onAutoLockHedge={handleAutoLockHedge}
+                onClearPaperHistory={handleClearPaperHistory}
+                onSyncPositions={handleSyncPositions}
+                onExitPosition={handleExitPosition}
+              />
+              <LiveStatusLog events={auditEvents} onClearAll={handleClearAuditLogs} />
+            </main>
+          </>
+        )}
       </div>
 
       <PaperSeedModal

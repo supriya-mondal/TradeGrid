@@ -140,14 +140,17 @@ export function RiskControlBar({ riskStatus, onUpdated }: RiskControlBarProps) {
         </div>
 
         <div className="risk-bar-right">
-          <label className="one-click-toggle" title="Include excluded positions when evaluating Global Profit/Loss triggers">
+          <label
+            className="one-click-toggle"
+            title="When checked, excluded positions still count toward your Profit Target, Loss Limit, and Lock & Trail P&L (they are still never auto-exited). Uncheck to evaluate triggers on non-excluded trades only."
+          >
             <input
               type="checkbox"
               checked={draft.includeExcludedInMtm}
               disabled={saving}
               onChange={(e) => handleToggleIncludeExcluded(e.target.checked)}
             />
-            <span>Include Excluded in Global MTM</span>
+            <span>Count excluded trades in P&amp;L</span>
           </label>
 
           {riskStatus && !riskStatus.policy.includeExcludedInMtm && (

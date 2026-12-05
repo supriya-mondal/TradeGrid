@@ -65,7 +65,8 @@ When you want to enter a spread (for example, buying a protective option and sel
 **Why TradeGrid does this better than manual ordering:**
 - **Splits big orders automatically:** Exchanges block orders above a certain size ("freeze limit"). TradeGrid splits a 30-lot NIFTY trade into **27 lots + 3 lots** automatically.
 - **Buys protection first:** With **`Hedged Sequence (Buys → Sells)`** checked, TradeGrid waits for your **Buy** (protection) leg to fill before placing your **Sell** leg—saving margin and preventing rejections.
-- **If a Sell order is waiting:** You'll see a **Leg-In Alert**. Click **`Chase Now`** to let TradeGrid gently adjust the price until it fills, **`Retry Sell`** if it halted, or **`Cancel`** to stop remaining waves.
+- **If a Sell order is waiting:** You'll see a **Leg-In Alert**. Click **`Chase Now`** to let TradeGrid gently adjust the price until it fills, **`Retry Sell`** if it halted, or **`Cancel`** to stop remaining waves. Or switch to **`Orders`** in the top bar—any waiting orders from your basket *or* placed directly on your broker app sync there automatically with the live 5-level order book, **`Chase Now`**, **`↻`** Bid sync, manual Price/Lots **`Update Order`**, **`Cancel Order`**, and full **Order Basket** controls.
+- **Duplicate Trade Notice:** If you pick a strike and side that is already open in your live positions (for example, the same strike is already bought), TradeGrid shows a **`Duplicate Trade Notice`** popup with an **`OK`** button so you don't double up by accident—it never blocks or changes your order automatically.
 
 ---
 
@@ -77,6 +78,7 @@ When you want to enter a spread (for example, buying a protective option and sel
   - `THIN_BOOK` — Your trade is bigger than the top 5 order-book levels.
   - `STALE` / `NO ASK` / `ILLIQUID` — Prices are delayed or buyers/sellers are missing.
 - **`Closed (N)` Tab:** Shows finished trades with **Buy Qty**, **Sell Qty**, **Avg. Buy**, **Avg. Sell**, and **Realized P&L**.
+- **Works with trades placed on Kite too:** In `LIVE` mode, TradeGrid automatically pulls trades you placed or exited directly on the Zerodha Kite app/website (and you can click **`Sync`** anytime). You can also close any single row with its **`Exit`** → **`Confirm Exit`** button.
 
 ---
 
@@ -102,7 +104,7 @@ Want to hold one swing trade overnight while letting Risk Triggers or `EXIT ALL`
    - Click **`Auto-Lock Matching Long Hedge`** to exclude the protection leg too, **or**
    - Leave it unchecked and TradeGrid marks it **`HEDGE PROTECTED`** and automatically skips closing it anyway (so you never end up with an unprotected Short!).
    - *(Only check `Override — Allow Naked` if you intentionally want the protection leg closed.)*
-3. **Include Excluded in Global MTM:** Leave ON if excluded trades should still count toward your Profit/Loss triggers, or turn OFF to track **`Eligible`** vs **`Excluded`** profit/loss separately.
+3. **Count excluded trades in P&L:** Leave ON if excluded trades should still count toward your Profit/Loss triggers, or turn OFF to track **`Eligible`** vs **`Excluded`** profit/loss separately.
 
 ---
 

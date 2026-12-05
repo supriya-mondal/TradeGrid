@@ -95,6 +95,7 @@ public final class TradeGridConstants {
     public static final long STREAM_COALESCE_INTERVAL_MS = 200L;
     public static final long PAPER_SYNTHETIC_TICK_INTERVAL_MS = 500L;
     public static final long RISK_EVAL_INTERVAL_MS = 100L;
+    public static final long LIVE_POSITION_SYNC_INTERVAL_MS = 5000L;
 
     // Option Chain Picker & Spot Cache
     public static final int DEFAULT_STRIKES_AROUND_ATM = 20;

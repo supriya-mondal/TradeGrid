@@ -9,7 +9,7 @@ TradeGrid is an automated execution and risk management terminal for **NSE (`NFO
 TradeGrid starts in **`PAPER`** mode by default so you can place simulated trades and verify risk rules safely before switching to real capital.
 
 1. **Start Backend & Frontend:**
-   - Backend (`http://localhost:8080`): run `cd backend && mvn spring-boot:run`
+   - Backend (`http://localhost:9091`): run `cd backend && mvn spring-boot:run`
    - Frontend (`http://localhost:5173`): run `cd frontend && npm run dev`
 2. **Paper Mode (Live Data + Simulated Trades):**
    - Orders placed from the **Order Basket** or exited via **Safe Exit** simulate fills, maintain simulated positions/closed trades in SQLite (`backend/data/tradegrid.db`), and compute P&L in real time using live market depth (when connected to your broker feed) or simulated ticks.
@@ -25,7 +25,7 @@ TradeGrid starts in **`PAPER`** mode by default so you can place simulated trade
 
 ### A. Top Bar
 - **TradeGrid Brand & Mode Chip (`PAPER` / `LIVE`):** Shows the active execution mode.
-- **`Positions` Tab:** Primary trading workspace.
+- **`Positions` & `Orders` Tabs:** Switch between your primary `Positions` workspace and the **`Orders`** page (auto-syncs both Order Basket and existing broker orders with live 5-level depth cards, `Chase Now`, manual Price/Lots editing, `↻` latest Bid sync, `Cancel Order`, and full **Order Basket** controls).
 - **Feed Status (`LIVE` / `CONNECTING` / `FEED STALE`):** Green when WebSocket is connected and every open leg has received quotes within `3s`; red if depth is stale or a Short has an empty Ask book.
 - **Safe Exit Controls:**
   - **Sequence Dropdown:** Choose **`All Shorts → Longs`** (default) or **`Interleaved Batches`**.
@@ -60,7 +60,7 @@ Automates exits based on your **Open Realizable MTM** (excluding already-realize
   - **Trail Step Gain (+₹) / Trail Floor Raise (+₹):** Every `+X` gain above activation raises the active floor by `+Y`.
   - When active, a live **`Active Floor: +₹...`** badge appears.
 - **Debounce (ms):** Continuous hold time required before a trigger fires (default `500ms`) so momentary spikes do not trigger false exits.
-- **`Include Excluded in Global MTM` Toggle:** Default **ON** (excluded positions still count toward global MTM). Toggle **OFF** to evaluate triggers only on **Eligible MTM**, with Eligible and Excluded MTM shown separately.
+- **`Count excluded trades in P&L` Toggle:** Default **ON** (excluded positions still count toward global MTM). Toggle **OFF** to evaluate triggers only on **Eligible MTM**, with Eligible and Excluded MTM shown separately.
 - **Actions:** Click **`Arm Triggers`** to enable monitoring, **`Apply & Keep Armed`** after editing armed thresholds, or **`Disarm`** to turn triggers off.
 
 ### E. Order Basket (Hedged Entry & Freeze-Limit Waves)
@@ -82,13 +82,14 @@ Click **`+ New Basket`** to build multi-leg option baskets cleanly without hitti
   - Remove completed/cancelled cards anytime with **`×`** on a card or **`Clear Finished`** in the Order Basket header.
 
 ### F. KPI Summary Strip
-- **Realizable MTM (Open):** Live 5-level depth-weighted unrealized P&L (or **Eligible Realizable MTM** + **Excluded MTM** when `Include Excluded in Global MTM` is OFF).
+- **Realizable MTM (Open):** Live 5-level depth-weighted unrealized P&L (or **Eligible Realizable MTM** + **Excluded MTM** when `Count excluded trades in P&L` is OFF).
 - **Realized Today:** Closed intraday P&L (tracked separately so it never distorts open risk triggers).
 - **Last Evaluated:** Timestamp (`IST`) of the latest MTM snapshot.
 
 ### G. Positions (`Open` & `Closed` Tabs)
-- **`Open (N)` Tab:** Lists active open positions with `Exclude` checkbox, `Product` (`NRML`/`MIS`), `Instrument`, `Qty.`, `Avg.`, `Real Price`, `Real P&L`, and `Status` flags (`EXCLUDED`, `HEDGE PROTECTED`, `THIN_BOOK`, `STALE`, `NO ASK`, `ILLIQUID`).
+- **`Open (N)` Tab:** Lists active open positions with `Exclude` checkbox, `Product` (`NRML`/`MIS`), `Instrument`, `Qty.`, `Avg.`, `Real Price`, `Real P&L`, `Status` flags (`EXCLUDED`, `HEDGE PROTECTED`, `THIN_BOOK`, `STALE`, `NO ASK`, `ILLIQUID`), and a per-row **`Exit`** button (with inline **`Confirm Exit`** / **`Cancel`**) to close any single leg safely.
 - **`Closed (N)` Tab:** Lists squared-off positions for the day (`Buy Qty`, `Sell Qty`, `Avg. Buy`, `Avg. Sell`, and `Realized P&L`).
+- **`Sync`:** Pulls the latest open & closed positions from your broker (in `LIVE` mode, TradeGrid also syncs automatically on Kite order updates and every `5s` so trades placed or exited directly on the Kite app appear here).
 - **`Clear Paper History`:** Shown in `PAPER` mode when paper trades exist to clear open/closed paper trade records.
 
 ### H. Activity Log

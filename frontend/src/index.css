@@ -107,15 +107,35 @@ body {
   gap: 18px;
 }
 
+.kite-nav-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+}
+
 .kite-nav-tab {
+  appearance: none;
+  border: none;
+  background: transparent;
   height: 52px;
   display: inline-flex;
   align-items: center;
+  font-family: inherit;
   font-size: 13px;
   font-weight: 500;
-  color: var(--kite-orange);
-  border-bottom: 2px solid var(--kite-orange);
+  color: var(--text-secondary);
+  border-bottom: 2px solid transparent;
   padding-inline: 2px;
+  cursor: pointer;
+}
+
+.kite-nav-tab:hover {
+  color: var(--text-primary);
+}
+
+.kite-nav-tab.active {
+  color: var(--kite-orange);
+  border-bottom-color: var(--kite-orange);
 }
 
 .kite-status-text {
@@ -1357,6 +1377,198 @@ dialog.alarm-dialog {
 }
 
 .quote-fill-btn:hover {
+  border-color: var(--kite-blue);
+  color: var(--kite-blue);
+}
+
+/* Orders Page & Depth Cards */
+.orders-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.orders-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.order-depth-card {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-page);
+  overflow: hidden;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+}
+
+.order-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.order-card-head.buy {
+  background: rgba(65, 132, 243, 0.22);
+}
+
+.order-card-head.sell {
+  background: rgba(223, 81, 76, 0.22);
+}
+
+.order-card-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.order-side-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #ffffff;
+  letter-spacing: 0.04em;
+}
+
+.order-side-badge.buy {
+  background: var(--kite-blue);
+}
+
+.order-side-badge.sell {
+  background: var(--kite-red);
+}
+
+.order-card-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.order-card-meta {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.order-card-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.depth-book-wrap {
+  padding: 10px 14px 6px;
+  overflow-x: auto;
+}
+
+.depth-book-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.depth-book-table thead th {
+  background: transparent;
+  padding: 6px 10px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.depth-book-table tbody td {
+  padding: 5px 10px;
+  border-bottom: none;
+}
+
+.depth-book-table tfoot td {
+  padding: 7px 10px;
+  background: transparent;
+  border-top: 1px solid var(--border);
+  font-weight: 600;
+}
+
+.depth-price-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 1px 4px;
+  border-radius: 2px;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.depth-price-btn.bid:hover {
+  background: rgba(65, 132, 243, 0.16);
+  color: var(--kite-blue);
+}
+
+.depth-price-btn.ask:hover {
+  background: rgba(223, 81, 76, 0.16);
+  color: var(--kite-red);
+}
+
+.order-card-controls {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-subtle);
+}
+
+.order-radio-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.order-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.order-radio.disabled {
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+.order-control-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sync-bid-btn {
+  appearance: none;
+  border: 1px solid var(--border-input);
+  background: var(--bg-page);
+  color: var(--text-secondary);
+  width: 28px;
+  height: 28px;
+  border-radius: 3px;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sync-bid-btn:hover {
   border-color: var(--kite-blue);
   color: var(--kite-blue);
 }
