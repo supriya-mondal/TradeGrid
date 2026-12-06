@@ -23,7 +23,7 @@ interface AuthNotice {
 }
 
 export default function App() {
-  const { mtm, auditEvents, safeExitRun, riskStatus, buckets, indices, wsConnected, error, refresh } =
+  const { mtm, auditEvents, safeExitRun, riskStatus, buckets, indices, wsConnected, error, refresh, clearSafeExitRun } =
     useTradeStream();
   const [kiteModalOpen, setKiteModalOpen] = useState(false);
   const [paperModalOpen, setPaperModalOpen] = useState(false);
@@ -56,9 +56,13 @@ export default function App() {
   }, []);
 
   const ordersSyncInFlight = useRef(false);
+  const ordersSyncPending = useRef(false);
 
   const fetchOpenOrders = useCallback(async () => {
-    if (ordersSyncInFlight.current) return;
+    if (ordersSyncInFlight.current) {
+      ordersSyncPending.current = true;
+      return;
+    }
     ordersSyncInFlight.current = true;
     try {
       const res = await fetch('/api/v1/orders/open');
@@ -69,8 +73,21 @@ export default function App() {
       // ignore transient errors
     } finally {
       ordersSyncInFlight.current = false;
+      if (ordersSyncPending.current) {
+        ordersSyncPending.current = false;
+        void fetchOpenOrders();
+      }
     }
   }, []);
+
+  const exitActive = Boolean(
+    safeExitRun &&
+      safeExitRun.state !== 'IDLE' &&
+      safeExitRun.state !== 'COMPLETED' &&
+      safeExitRun.state !== 'HALTED_STUCK_SHORT' &&
+      safeExitRun.state !== 'CANCELLED',
+  );
+  const anyBucketChasing = buckets.some((b) => b.status === 'RUNNING');
 
   // Sync on initial load, reload, WS reconnect, mode/auth change, or bucket/exit updates
   useEffect(() => {
@@ -80,12 +97,17 @@ export default function App() {
   // Immediate sync when opening the Orders page + periodic polling
   useEffect(() => {
     void fetchOpenOrders();
-    const intervalMs = activePage === 'ORDERS' ? 2000 : 5000;
+    const intervalMs =
+      activePage === 'ORDERS' && (exitActive || anyBucketChasing)
+        ? 500
+        : activePage === 'ORDERS'
+          ? 2000
+          : 5000;
     const timer = window.setInterval(() => {
       void fetchOpenOrders();
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [activePage, fetchOpenOrders]);
+  }, [activePage, exitActive, anyBucketChasing, fetchOpenOrders]);
 
   // Immediate sync when returning to the browser tab (e.g. after placing/cancelling on Kite app)
   useEffect(() => {
@@ -252,6 +274,7 @@ export default function App() {
   const handleClearPaperHistory = async () => {
     await fetch('/api/v1/paper/history', { method: 'DELETE' });
     refresh();
+    void fetchOpenOrders();
   };
 
   const handleSyncPositions = async () => {
@@ -268,13 +291,24 @@ export default function App() {
     refresh();
   };
 
+  const handleAbortSafeExit = async () => {
+    await fetch('/api/v1/exit/abort', { method: 'POST' });
+    refresh();
+    void fetchOpenOrders();
+  };
+
+  const handleDismissSafeExit = async (runId: string) => {
+    clearSafeExitRun();
+    try {
+      await fetch(`/api/v1/exit/latest?runId=${encodeURIComponent(runId)}`, {
+        method: 'DELETE',
+      });
+    } catch {
+      // ignore transient errors; localStorage fallback keeps it dismissed
+    }
+  };
+
   const hasOpenPositions = (mtm?.positions ?? []).some((p) => p.netQty !== 0);
-  const exitActive = Boolean(
-    safeExitRun &&
-      safeExitRun.state !== 'IDLE' &&
-      safeExitRun.state !== 'COMPLETED' &&
-      safeExitRun.state !== 'HALTED_STUCK_SHORT',
-  );
 
   return (
     <>
@@ -345,7 +379,12 @@ export default function App() {
           <FeedStaleBanner feedHealth={mtm.feedHealth} />
         )}
 
-        <SafeExitProgressBanner run={safeExitRun} onAggressiveFill={handleAggressiveFill} />
+        <SafeExitProgressBanner
+          run={safeExitRun}
+          onAggressiveFill={handleAggressiveFill}
+          onAbort={handleAbortSafeExit}
+          onDismiss={handleDismissSafeExit}
+        />
 
         {activePage === 'ORDERS' ? (
           <OrdersPage

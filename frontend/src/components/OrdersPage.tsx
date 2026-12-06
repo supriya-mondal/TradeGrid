@@ -287,10 +287,22 @@ export function OrdersPage({ orders, buckets, openPositions, onRefresh }: Orders
                     </span>
                     <strong className="order-card-title">{formatInstrumentTitle(order)}</strong>
                     <span className={`product-tag ${order.product}`}>{order.product}</span>
-                    <span className={`status-tag ${order.source === 'BUCKET' ? 'warn' : 'ok'}`}>
-                      {order.source === 'BUCKET' && order.bucketId
-                        ? `BUCKET ${order.bucketId}`
-                        : 'BROKER ORDER'}
+                    <span
+                      className={`status-tag ${
+                        order.source === 'SAFE_EXIT'
+                          ? 'danger'
+                          : order.source === 'BUCKET' || order.source === 'CHASER'
+                            ? 'warn'
+                            : 'ok'
+                      }`}
+                    >
+                      {order.source === 'SAFE_EXIT'
+                        ? 'SAFE EXIT'
+                        : order.source === 'CHASER'
+                          ? 'CHASING'
+                          : order.source === 'BUCKET' && order.bucketId
+                            ? `BUCKET ${order.bucketId}`
+                            : 'BROKER ORDER'}
                     </span>
                     <span className="order-card-meta num">
                       {order.tradingSymbol} · {order.orderId} · {order.filledQty}/{order.quantity} qty
@@ -466,14 +478,16 @@ export function OrdersPage({ orders, buckets, openPositions, onRefresh }: Orders
                   </div>
 
                   <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: 8 }}>
-                    <button
-                      type="button"
-                      className="btn btn-orange"
-                      disabled={isBusy}
-                      onClick={() => handleChaseOrder(order)}
-                    >
-                      Chase Now
-                    </button>
+                    {order.source !== 'SAFE_EXIT' && order.source !== 'CHASER' && (
+                      <button
+                        type="button"
+                        className="btn btn-orange"
+                        disabled={isBusy}
+                        onClick={() => handleChaseOrder(order)}
+                      >
+                        Chase Now
+                      </button>
+                    )}
                     <button
                       type="button"
                       className={`btn ${isBuy ? 'btn-blue' : 'btn-danger'}`}

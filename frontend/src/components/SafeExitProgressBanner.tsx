@@ -5,6 +5,8 @@ import type { SafeExitRunSnapshot, SafeExitState } from '../types';
 interface SafeExitProgressBannerProps {
   run: SafeExitRunSnapshot | null;
   onAggressiveFill: (chaserId: string) => void;
+  onAbort: () => void;
+  onDismiss: (runId: string) => void;
 }
 
 const STEP_ORDER: SafeExitState[] = [
@@ -15,8 +17,21 @@ const STEP_ORDER: SafeExitState[] = [
   'COMPLETED',
 ];
 
-export function SafeExitProgressBanner({ run, onAggressiveFill }: SafeExitProgressBannerProps) {
-  const [dismissedRunId, setDismissedRunId] = useState<string | null>(null);
+const DISMISSED_RUN_STORAGE_KEY = 'tradegrid-dismissed-safe-exit-run-id';
+
+export function SafeExitProgressBanner({
+  run,
+  onAggressiveFill,
+  onAbort,
+  onDismiss,
+}: SafeExitProgressBannerProps) {
+  const [dismissedRunId, setDismissedRunId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(DISMISSED_RUN_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  });
 
   if (!run || dismissedRunId === run.runId) {
     return null;
@@ -24,11 +39,14 @@ export function SafeExitProgressBanner({ run, onAggressiveFill }: SafeExitProgre
 
   const isHalted = run.state === 'HALTED_STUCK_SHORT';
   const isCompleted = run.state === 'COMPLETED';
-  const canDismiss = isHalted || isCompleted;
+  const isCancelled = run.state === 'CANCELLED';
+  const isRunning = !isHalted && !isCompleted && !isCancelled;
+  const canDismiss = isHalted || isCompleted || isCancelled;
 
-  const currentIdx = isHalted
-    ? STEP_ORDER.indexOf('CLOSING_SHORTS')
-    : STEP_ORDER.indexOf(run.state);
+  const currentIdx =
+    isHalted || isCancelled
+      ? STEP_ORDER.indexOf('CLOSING_SHORTS')
+      : STEP_ORDER.indexOf(run.state);
 
   const steps = [
     { key: 'CANCELLING_OPEN_ORDERS', label: '1. Cancel Working Orders' },
@@ -43,7 +61,7 @@ export function SafeExitProgressBanner({ run, onAggressiveFill }: SafeExitProgre
     },
     {
       key: 'COMPLETED',
-      label: isHalted ? 'Halted (Zero-Naked-Short)' : '5. Completed',
+      label: isHalted ? 'Halted (Zero-Naked-Short)' : isCancelled ? 'Cancelled' : '5. Completed',
     },
   ];
 
@@ -64,11 +82,32 @@ export function SafeExitProgressBanner({ run, onAggressiveFill }: SafeExitProgre
         </div>
 
         <div className="exit-banner-actions">
-          <span className={`status-tag ${isHalted ? 'danger' : isCompleted ? 'ok' : 'warn'}`}>
+          <span className={`status-tag ${isHalted || isCancelled ? 'danger' : isCompleted ? 'ok' : 'warn'}`}>
             {run.state}
           </span>
+          {isRunning && (
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={onAbort}
+            >
+              Cancel Exit
+            </button>
+          )}
           {canDismiss && (
-            <button type="button" className="btn" onClick={() => setDismissedRunId(run.runId)}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setDismissedRunId(run.runId);
+                try {
+                  localStorage.setItem(DISMISSED_RUN_STORAGE_KEY, run.runId);
+                } catch {
+                  // ignore storage errors
+                }
+                onDismiss(run.runId);
+              }}
+            >
               Dismiss
             </button>
           )}
@@ -78,12 +117,12 @@ export function SafeExitProgressBanner({ run, onAggressiveFill }: SafeExitProgre
       <div className="exit-steps">
         {steps.map((step, idx) => {
           let stepClass = 'pending';
-          if (isHalted && idx === 4) {
+          if ((isHalted || isCancelled) && idx === 4) {
             stepClass = 'failed';
           } else if (isCompleted || idx < currentIdx) {
             stepClass = 'done';
           } else if (idx === currentIdx) {
-            stepClass = isHalted ? 'failed' : 'active';
+            stepClass = isHalted || isCancelled ? 'failed' : 'active';
           }
           return (
             <div key={step.key} className={`exit-step ${stepClass}`}>

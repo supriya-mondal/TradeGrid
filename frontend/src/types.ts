@@ -14,7 +14,8 @@ export type SafeExitState =
   | 'CLOSING_SHORTS'
   | 'HALTED_STUCK_SHORT'
   | 'CLOSING_LONGS'
-  | 'COMPLETED';
+  | 'COMPLETED'
+  | 'CANCELLED';
 export type ChaserStatus =
   | 'PLACING'
   | 'CHASING'
@@ -258,7 +259,7 @@ export interface OpenOrderDepthView {
   status: string;
   statusMessage: string | null;
   placedAt: string;
-  source: 'BUCKET' | 'BROKER';
+  source: 'BUCKET' | 'BROKER' | 'SAFE_EXIT' | 'CHASER';
   bucketId: string | null;
   waveLegId: string | null;
   bids: OrderDepthRow[];

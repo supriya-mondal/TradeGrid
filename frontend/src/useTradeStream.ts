@@ -15,6 +15,7 @@ interface StreamEnvelope {
     | 'AUDIT_EVENT'
     | 'AUDIT_CLEARED'
     | 'SAFE_EXIT_UPDATE'
+    | 'SAFE_EXIT_CLEARED'
     | 'RISK_UPDATE'
     | 'BUCKET_UPDATE'
     | 'BUCKETS_SYNC'
@@ -85,6 +86,8 @@ export function useTradeStream() {
             setAuditEvents([]);
           } else if (msg.type === 'SAFE_EXIT_UPDATE') {
             setSafeExitRun(msg.payload as SafeExitRunSnapshot);
+          } else if (msg.type === 'SAFE_EXIT_CLEARED') {
+            setSafeExitRun(null);
           } else if (msg.type === 'RISK_UPDATE') {
             setRiskStatus(msg.payload as RiskStatusSnapshot);
           } else if (msg.type === 'BUCKET_UPDATE') {
@@ -133,5 +136,7 @@ export function useTradeStream() {
     };
   }, [fetchSnapshot]);
 
-  return { mtm, auditEvents, safeExitRun, riskStatus, buckets, indices, wsConnected, error, refresh: fetchSnapshot };
+  const clearSafeExitRun = useCallback(() => setSafeExitRun(null), []);
+
+  return { mtm, auditEvents, safeExitRun, riskStatus, buckets, indices, wsConnected, error, refresh: fetchSnapshot, clearSafeExitRun };
 }
