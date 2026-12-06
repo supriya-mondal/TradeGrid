@@ -101,6 +101,36 @@ public class ChaserTask {
         this.aggressiveOverrideRequested = true;
     }
 
+    public synchronized void cancel(String reason) {
+        if (isTerminal()) {
+            return;
+        }
+        String msg = (reason != null && !reason.isBlank()) ? reason : "Cancelled";
+        this.status = ChaserStatus.CANCELLED;
+        this.message = msg;
+        if (currentOrderId != null) {
+            try {
+                Optional<BrokerOrder> orderOpt = broker.fetchOrder(currentOrderId);
+                if (orderOpt.isPresent() && orderOpt.get().status() == OrderStatus.OPEN) {
+                    broker.cancelOrder(currentOrderId);
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
+        persistOrder(OrderStatus.CANCELLED.name());
+        log(AuditSeverity.INFO, "CHASER", instrument.tradingSymbol() + " " + profile + " cancelled: " + msg);
+    }
+
+    public synchronized void notifyManualModify(BigDecimal newPrice) {
+        if (isTerminal() || newPrice == null || newPrice.compareTo(BigDecimal.ZERO) <= 0) {
+            return;
+        }
+        this.currentLimitPrice = newPrice;
+        this.lastRepriceAt = clock.instant();
+        this.message = "Manual price update @ ₹" + newPrice;
+        persistOrder(OrderStatus.OPEN.name());
+    }
+
     public synchronized void step() {
         if (isTerminal()) {
             return;
@@ -115,9 +145,22 @@ public class ChaserTask {
 
         Optional<BrokerOrder> orderOpt = broker.fetchOrder(currentOrderId);
         if (orderOpt.isEmpty()) {
+            this.status = ChaserStatus.CANCELLED;
+            this.message = "Order no longer exists at broker";
+            persistOrder(OrderStatus.CANCELLED.name());
             return;
         }
         BrokerOrder order = orderOpt.get();
+        if (order.status() == OrderStatus.CANCELLED) {
+            this.status = ChaserStatus.CANCELLED;
+            this.message = "Order cancelled externally";
+            persistOrder(OrderStatus.CANCELLED.name());
+            return;
+        }
+        if (order.price() != null && order.price().compareTo(BigDecimal.ZERO) > 0
+                && (currentLimitPrice == null || order.price().compareTo(currentLimitPrice) != 0)) {
+            this.currentLimitPrice = order.price();
+        }
         this.currentOrderFilledQty = order.filledQty();
         int totalFilled = priorFilledQty + currentOrderFilledQty;
 
@@ -402,5 +445,9 @@ public class ChaserTask {
 
     public String getCurrentOrderId() {
         return currentOrderId;
+    }
+
+    public String getRunId() {
+        return runId;
     }
 }

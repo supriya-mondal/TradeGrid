@@ -110,6 +110,82 @@ class SinglePositionExitTest {
         assertThat(safeExitOrchestrator.getLatestRun().stuckShorts()).containsExactly("NIFTY26000CE");
     }
 
+    @Test
+    void dismissesCompletedRunAndClearsSnapshotAcrossReloads() throws Exception {
+        paperBrokerAdapter.seedPosition("NIFTY26000CE", "NRML", 1, true, new BigDecimal("128.50"), BigDecimal.ZERO);
+
+        HttpResponse<String> exitResp = http.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:" + port + "/api/v1/exit/position/NIFTY26000CE"))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"mode\":\"GRACEFUL\"}"))
+                        .build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(exitResp.statusCode()).isEqualTo(200);
+        awaitRunTerminal();
+        String runId = safeExitOrchestrator.getLatestRun().runId();
+
+        HttpResponse<String> latestBefore = http.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:" + port + "/api/v1/exit/latest"))
+                        .GET()
+                        .build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(latestBefore.statusCode()).isEqualTo(200);
+
+        HttpResponse<String> snapshotBefore = http.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:" + port + "/api/v1/dashboard/snapshot"))
+                        .GET()
+                        .build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(snapshotBefore.statusCode()).isEqualTo(200);
+        assertThat(objectMapper.readTree(snapshotBefore.body()).path("safeExitRun").isNull()).isFalse();
+
+        HttpResponse<String> wrongDismiss = http.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:" + port + "/api/v1/exit/latest?runId=EXIT-WRONG"))
+                        .DELETE()
+                        .build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(wrongDismiss.statusCode()).isEqualTo(200);
+        assertThat(objectMapper.readTree(wrongDismiss.body()).path("dismissed").asBoolean()).isFalse();
+        assertThat(safeExitOrchestrator.getLatestRun()).isNotNull();
+
+        HttpResponse<String> dismissResp = http.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:" + port + "/api/v1/exit/latest?runId=" + runId))
+                        .DELETE()
+                        .build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(dismissResp.statusCode()).isEqualTo(200);
+        assertThat(objectMapper.readTree(dismissResp.body()).path("dismissed").asBoolean()).isTrue();
+
+        HttpResponse<String> latestAfter = http.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:" + port + "/api/v1/exit/latest"))
+                        .GET()
+                        .build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(latestAfter.statusCode()).isEqualTo(204);
+
+        HttpResponse<String> snapshotAfter = http.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:" + port + "/api/v1/dashboard/snapshot"))
+                        .GET()
+                        .build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(snapshotAfter.statusCode()).isEqualTo(200);
+        assertThat(objectMapper.readTree(snapshotAfter.body()).path("safeExitRun").isNull()).isTrue();
+    }
+
     private void awaitRunTerminal() throws InterruptedException {
         long deadline = System.currentTimeMillis() + 5000L;
         while (System.currentTimeMillis() < deadline) {

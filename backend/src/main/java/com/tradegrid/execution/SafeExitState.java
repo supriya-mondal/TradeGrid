@@ -7,5 +7,6 @@ public enum SafeExitState {
     CLOSING_SHORTS,
     HALTED_STUCK_SHORT,
     CLOSING_LONGS,
-    COMPLETED
+    COMPLETED,
+    CANCELLED
 }

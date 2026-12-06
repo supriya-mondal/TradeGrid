@@ -14,9 +14,11 @@ import com.tradegrid.persistence.ChaserSettingsRepository;
 import com.tradegrid.persistence.SafeExitRepository;
 import org.springframework.stereotype.Service;
 
+import java.math.BigDecimal;
 import java.time.Clock;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -115,6 +117,52 @@ public class SmartLimitChaserService {
             return false;
         }
         task.requestAggressiveFill();
+        return true;
+    }
+
+    public void cancelAllForRun(String runId, String reason) {
+        if (runId == null || runId.isBlank()) {
+            return;
+        }
+        for (ChaserTask task : activeTasks.values()) {
+            if (runId.equals(task.getRunId()) && !task.isTerminal()) {
+                task.cancel(reason);
+            }
+        }
+    }
+
+    public void cancelAllActive(String reason) {
+        for (ChaserTask task : activeTasks.values()) {
+            if (!task.isTerminal()) {
+                task.cancel(reason);
+            }
+        }
+    }
+
+    public Optional<ChaserTask> findActiveTaskByOrderId(String orderId) {
+        if (orderId == null || orderId.isBlank()) {
+            return Optional.empty();
+        }
+        return activeTasks.values().stream()
+                .filter(task -> !task.isTerminal() && orderId.equals(task.getCurrentOrderId()))
+                .findFirst();
+    }
+
+    public boolean notifyManualModify(String orderId, BigDecimal newPrice) {
+        Optional<ChaserTask> taskOpt = findActiveTaskByOrderId(orderId);
+        if (taskOpt.isEmpty()) {
+            return false;
+        }
+        taskOpt.get().notifyManualModify(newPrice);
+        return true;
+    }
+
+    public boolean cancelByOrderId(String orderId, String reason) {
+        Optional<ChaserTask> taskOpt = findActiveTaskByOrderId(orderId);
+        if (taskOpt.isEmpty()) {
+            return false;
+        }
+        taskOpt.get().cancel(reason);
         return true;
     }
 

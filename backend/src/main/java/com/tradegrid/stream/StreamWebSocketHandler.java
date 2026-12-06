@@ -65,6 +65,7 @@ public class StreamWebSocketHandler extends TextWebSocketHandler {
         auditService.addListener(this::broadcastAuditEvent);
         auditService.addClearListener(this::broadcastAuditCleared);
         safeExitOrchestrator.addListener(this::broadcastSafeExit);
+        safeExitOrchestrator.addClearListener(this::broadcastSafeExitCleared);
         riskEvaluator.addListener(this::broadcastRiskStatus);
         bucketOrchestrator.addListener(this::broadcastBucketUpdate);
         bucketOrchestrator.addSyncListener(this::broadcastBucketsSync);
@@ -153,6 +154,13 @@ public class StreamWebSocketHandler extends TextWebSocketHandler {
             return;
         }
         broadcast(new StreamMessage<>("AUDIT_CLEARED", java.util.Map.of("cleared", true)));
+    }
+
+    private void broadcastSafeExitCleared() {
+        if (sessions.isEmpty()) {
+            return;
+        }
+        broadcast(new StreamMessage<>("SAFE_EXIT_CLEARED", java.util.Map.of("cleared", true)));
     }
 
     private void broadcast(StreamMessage<?> message) {

@@ -59,7 +59,10 @@ public class SafeExitOrchestrator {
     private final PositionExclusionService exclusionService;
 
     private final List<Consumer<SafeExitRunSnapshot>> listeners = new CopyOnWriteArrayList<>();
+    private final List<Runnable> clearListeners = new CopyOnWriteArrayList<>();
     private final AtomicReference<SafeExitRunSnapshot> latestRun = new AtomicReference<>();
+    private volatile String abortedRunId;
+    private volatile Thread activeRunThread;
 
     public SafeExitOrchestrator(
             BrokerRouter brokerRouter,
@@ -98,8 +101,55 @@ public class SafeExitOrchestrator {
         listeners.add(listener);
     }
 
+    public void addClearListener(Runnable listener) {
+        clearListeners.add(listener);
+    }
+
     public SafeExitRunSnapshot getLatestRun() {
         return latestRun.get();
+    }
+
+    public synchronized boolean dismissLatestRun(String runId) {
+        SafeExitRunSnapshot current = latestRun.get();
+        if (current == null || isRunningState(current.state())) {
+            return false;
+        }
+        if (runId != null && !runId.isBlank() && !runId.equals(current.runId())) {
+            return false;
+        }
+        latestRun.set(null);
+        for (Runnable listener : clearListeners) {
+            listener.run();
+        }
+        return true;
+    }
+
+    public synchronized SafeExitRunSnapshot abortActiveRun(String reason) {
+        SafeExitRunSnapshot current = latestRun.get();
+        if (current == null || !isRunningState(current.state())) {
+            return current;
+        }
+        this.abortedRunId = current.runId();
+        String msg = (reason != null && !reason.isBlank()) ? reason : "Safe Exit cancelled by trader";
+        chaserService.cancelAllForRun(current.runId(), msg);
+        Thread thread = this.activeRunThread;
+        if (thread != null) {
+            thread.interrupt();
+        }
+        realMtmEngine.refreshPositions();
+        return finishRun(current, SafeExitState.CANCELLED, List.of(), msg);
+    }
+
+    public synchronized void abortAndDismissIfRunning(String reason) {
+        SafeExitRunSnapshot current = latestRun.get();
+        if (current != null && isRunningState(current.state())) {
+            abortActiveRun(reason);
+        }
+        dismissLatestRun(null);
+    }
+
+    private boolean isAborted(String runId) {
+        return runId != null && runId.equals(abortedRunId);
     }
 
     public synchronized SafeExitRunSnapshot triggerSafeExit(
@@ -140,9 +190,10 @@ public class SafeExitOrchestrator {
                 clock.instant(),
                 null
         );
+        this.abortedRunId = null;
         publish(initial);
 
-        Thread.ofVirtual().name("safe-exit-" + runId).start(() -> executeRun(initial));
+        this.activeRunThread = Thread.ofVirtual().name("safe-exit-" + runId).start(() -> executeRun(initial));
         return initial;
     }
 
@@ -179,9 +230,10 @@ public class SafeExitOrchestrator {
                 clock.instant(),
                 null
         );
+        this.abortedRunId = null;
         publish(initial);
 
-        Thread.ofVirtual().name("safe-exit-" + runId)
+        this.activeRunThread = Thread.ofVirtual().name("safe-exit-" + runId)
                 .start(() -> executeSinglePositionRun(initial, tradingSymbol.trim()));
         return initial;
     }
@@ -242,6 +294,9 @@ public class SafeExitOrchestrator {
         );
         ChaserProfile profile = isShort ? ChaserProfile.SHORT_EXIT : ChaserProfile.LONG_EXIT;
         while (remaining > 0) {
+            if (isAborted(state.runId())) {
+                return latestRun.get();
+            }
             int sliceQty = Math.min(remaining, maxOrderQty);
             ChaserTask task = chaserService.createTask(
                     state.runId(),
@@ -254,6 +309,9 @@ public class SafeExitOrchestrator {
             );
             SafeExitRunSnapshot currentRef = state;
             ChaserTaskSnapshot res = chaserService.runToCompletion(task, () -> publish(withChasers(currentRef)));
+            if (isAborted(state.runId())) {
+                return latestRun.get();
+            }
             if (isShort && res.status() != ChaserStatus.FILLED) {
                 return haltStuckShorts(state, List.of(target.tradingSymbol()));
             }
@@ -346,6 +404,9 @@ public class SafeExitOrchestrator {
         );
         publish(state);
 
+        if (isAborted(runId)) {
+            return latestRun.get();
+        }
         if (state.sequenceMode() == ExitSequenceMode.INTERLEAVED_BATCHES) {
             return executeInterleavedBatches(state, broker, shorts, longs);
         }
@@ -375,6 +436,9 @@ public class SafeExitOrchestrator {
                                 shortPos.instrument().freezeQty()
                         );
                         while (remaining > 0) {
+                            if (isAborted(stateRef.get().runId())) {
+                                return;
+                            }
                             int sliceQty = Math.min(remaining, maxOrderQty);
                             ChaserTask task = chaserService.createTask(
                                     stateRef.get().runId(),
@@ -390,6 +454,9 @@ public class SafeExitOrchestrator {
                                     publish(withChasers(stateRef.get()));
                                 }
                             });
+                            if (isAborted(stateRef.get().runId())) {
+                                return;
+                            }
                             if (result.status() != ChaserStatus.FILLED) {
                                 stuckSymbols.add(shortPos.tradingSymbol());
                                 return;
@@ -409,8 +476,11 @@ public class SafeExitOrchestrator {
             }
 
             state = stateRef.get();
+            if (isAborted(state.runId())) {
+                return latestRun.get();
+            }
             if (!stuckSymbols.isEmpty()) {
-                return haltStuckShorts(state, List.copyOf(stuckSymbols));
+                return haltStuckShorts(state, List.of(stuckSymbols.toArray(String[]::new)));
             }
             realMtmEngine.refreshPositions();
         }
@@ -426,6 +496,9 @@ public class SafeExitOrchestrator {
                         longPos.instrument().freezeQty()
                 );
                 while (remaining > 0) {
+                    if (isAborted(state.runId())) {
+                        return latestRun.get();
+                    }
                     int sliceQty = Math.min(remaining, maxOrderQty);
                     ChaserTask task = chaserService.createTask(
                             state.runId(),
@@ -438,6 +511,9 @@ public class SafeExitOrchestrator {
                     );
                     SafeExitRunSnapshot currentRef = state;
                     chaserService.runToCompletion(task, () -> publish(withChasers(currentRef)));
+                    if (isAborted(state.runId())) {
+                        return latestRun.get();
+                    }
                     remaining -= sliceQty;
                 }
                 longsDone++;
@@ -464,10 +540,16 @@ public class SafeExitOrchestrator {
 
         int batchLots = Math.max(1, state.batchLots());
         while (hasRemaining(shortRemaining) || hasRemaining(longRemaining)) {
+            if (isAborted(state.runId())) {
+                return latestRun.get();
+            }
             if (hasRemaining(shortRemaining)) {
                 state = updateState(state, SafeExitState.CLOSING_SHORTS,
                         "Interleaved Batch: closing up to " + batchLots + " lot(s) per Short...");
                 for (Map.Entry<String, Integer> entry : shortRemaining.entrySet()) {
+                    if (isAborted(state.runId())) {
+                        return latestRun.get();
+                    }
                     int rem = entry.getValue();
                     if (rem <= 0) continue;
                     BrokerPosition pos = shorts.get(entry.getKey());
@@ -479,6 +561,9 @@ public class SafeExitOrchestrator {
                     );
                     SafeExitRunSnapshot currentRef = state;
                     ChaserTaskSnapshot res = chaserService.runToCompletion(task, () -> publish(withChasers(currentRef)));
+                    if (isAborted(state.runId())) {
+                        return latestRun.get();
+                    }
                     if (res.status() != ChaserStatus.FILLED) {
                         return haltStuckShorts(state, List.of(pos.tradingSymbol()));
                     }
@@ -487,9 +572,15 @@ public class SafeExitOrchestrator {
             }
 
             if (hasRemaining(longRemaining)) {
+                if (isAborted(state.runId())) {
+                    return latestRun.get();
+                }
                 state = updateState(state, SafeExitState.CLOSING_LONGS,
                         "Interleaved Batch: closing up to " + batchLots + " lot(s) per Long...");
                 for (Map.Entry<String, Integer> entry : longRemaining.entrySet()) {
+                    if (isAborted(state.runId())) {
+                        return latestRun.get();
+                    }
                     int rem = entry.getValue();
                     if (rem <= 0) continue;
                     BrokerPosition pos = longs.get(entry.getKey());
@@ -501,6 +592,9 @@ public class SafeExitOrchestrator {
                     );
                     SafeExitRunSnapshot currentRef = state;
                     chaserService.runToCompletion(task, () -> publish(withChasers(currentRef)));
+                    if (isAborted(state.runId())) {
+                        return latestRun.get();
+                    }
                     entry.setValue(rem - batchQty);
                 }
             }
@@ -714,6 +808,9 @@ public class SafeExitOrchestrator {
     }
 
     private void publish(SafeExitRunSnapshot snapshot) {
+        if (snapshot.runId().equals(abortedRunId) && snapshot.state() != SafeExitState.CANCELLED) {
+            return;
+        }
         latestRun.set(snapshot);
         repository.upsertRun(snapshot);
         for (Consumer<SafeExitRunSnapshot> listener : listeners) {
@@ -724,6 +821,7 @@ public class SafeExitOrchestrator {
     private static boolean isRunningState(SafeExitState state) {
         return state != SafeExitState.IDLE
                 && state != SafeExitState.COMPLETED
-                && state != SafeExitState.HALTED_STUCK_SHORT;
+                && state != SafeExitState.HALTED_STUCK_SHORT
+                && state != SafeExitState.CANCELLED;
     }
 }

@@ -11,6 +11,8 @@ import com.tradegrid.domain.OrderSide;
 import com.tradegrid.domain.OrderType;
 import com.tradegrid.domain.ProductType;
 import com.tradegrid.execution.bucket.EntryBucketOrchestrator;
+import com.tradegrid.execution.chaser.SmartLimitChaserService;
+import com.tradegrid.execution.exit.SafeExitOrchestrator;
 import com.tradegrid.mtm.RealMtmEngine;
 import com.tradegrid.persistence.PositionExclusionRepository;
 import com.tradegrid.risk.hedge.PositionExclusionService;
@@ -86,6 +88,8 @@ public class PaperController {
     private final EntryBucketOrchestrator bucketOrchestrator;
     private final PositionExclusionRepository exclusionRepository;
     private final PositionExclusionService exclusionService;
+    private final SafeExitOrchestrator safeExitOrchestrator;
+    private final SmartLimitChaserService chaserService;
 
     public PaperController(
             PaperBrokerAdapter paperBrokerAdapter,
@@ -94,7 +98,9 @@ public class PaperController {
             AuditService auditService,
             EntryBucketOrchestrator bucketOrchestrator,
             PositionExclusionRepository exclusionRepository,
-            PositionExclusionService exclusionService
+            PositionExclusionService exclusionService,
+            SafeExitOrchestrator safeExitOrchestrator,
+            SmartLimitChaserService chaserService
     ) {
         this.paperBrokerAdapter = paperBrokerAdapter;
         this.catalog = catalog;
@@ -103,6 +109,8 @@ public class PaperController {
         this.bucketOrchestrator = bucketOrchestrator;
         this.exclusionRepository = exclusionRepository;
         this.exclusionService = exclusionService;
+        this.safeExitOrchestrator = safeExitOrchestrator;
+        this.chaserService = chaserService;
     }
 
     @GetMapping("/instruments")
@@ -113,6 +121,8 @@ public class PaperController {
     @PostMapping("/positions")
     public Map<String, Object> seedPositions(@Valid @RequestBody SeedPositionsRequest request) {
         if (request.resetExisting()) {
+            safeExitOrchestrator.abortAndDismissIfRunning("Paper positions reset by user");
+            chaserService.cancelAllActive("Paper positions reset by user");
             paperBrokerAdapter.clearPositions();
         }
         for (SeedPositionItem item : request.positions()) {
@@ -136,6 +146,8 @@ public class PaperController {
 
     @DeleteMapping("/positions")
     public Map<String, Object> clearPositions() {
+        safeExitOrchestrator.abortAndDismissIfRunning("Paper positions cleared by user");
+        chaserService.cancelAllActive("Paper positions cleared by user");
         paperBrokerAdapter.clearPositions();
         realMtmEngine.clearDepthCache();
         realMtmEngine.refreshPositions();
@@ -145,6 +157,8 @@ public class PaperController {
 
     @DeleteMapping("/history")
     public Map<String, Object> clearPaperHistory() {
+        safeExitOrchestrator.abortAndDismissIfRunning("Paper trade cleared by user");
+        chaserService.cancelAllActive("Paper trade cleared by user");
         paperBrokerAdapter.clearPositions();
         bucketOrchestrator.clearFinishedBuckets();
         exclusionRepository.deleteAll();

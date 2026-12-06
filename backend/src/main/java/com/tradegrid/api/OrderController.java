@@ -223,6 +223,7 @@ public class OrderController {
 
         rateLimiter.acquire();
         broker.modifyOrder(orderId, roundedPrice, newQty);
+        chaserService.notifyManualModify(orderId, roundedPrice);
         auditService.log(
                 AuditSeverity.INFO,
                 "MANUAL_ORDER",
@@ -249,6 +250,7 @@ public class OrderController {
         if (existing.status() == OrderStatus.OPEN) {
             rateLimiter.acquire();
             broker.cancelOrder(orderId);
+            chaserService.cancelByOrderId(orderId, "Cancelled manually from Orders page");
             auditService.log(
                     AuditSeverity.INFO,
                     "MANUAL_ORDER",
@@ -343,6 +345,9 @@ public class OrderController {
         BigDecimal bestBid = priceCalculator.extractBestBid(depth);
         BigDecimal bestAsk = priceCalculator.extractBestAsk(depth);
         BigDecimal ltp = depth != null ? depth.ltp() : null;
+        String source = chaserService.findActiveTaskByOrderId(order.orderId())
+                .map(task -> task.getRunId() != null && task.getRunId().startsWith("EXIT-") ? "SAFE_EXIT" : "CHASER")
+                .orElse(bucketRef != null ? "BUCKET" : "BROKER");
 
         return new OpenOrderDepthView(
                 order.orderId(),
@@ -366,7 +371,7 @@ public class OrderController {
                 order.status().name(),
                 order.statusMessage(),
                 order.placedAt(),
-                bucketRef != null ? "BUCKET" : "BROKER",
+                source,
                 bucketRef != null ? bucketRef.bucketId() : null,
                 bucketRef != null ? bucketRef.waveLegId() : null,
                 bidRows,

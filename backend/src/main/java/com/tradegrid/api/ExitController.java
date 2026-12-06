@@ -9,12 +9,14 @@ import com.tradegrid.execution.SafeExitRunSnapshot;
 import com.tradegrid.execution.chaser.SmartLimitChaserService;
 import com.tradegrid.execution.exit.SafeExitOrchestrator;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.math.BigDecimal;
@@ -66,6 +68,18 @@ public class ExitController {
     public ResponseEntity<SafeExitRunSnapshot> latestExit() {
         SafeExitRunSnapshot latest = safeExitOrchestrator.getLatestRun();
         return latest != null ? ResponseEntity.ok(latest) : ResponseEntity.noContent().build();
+    }
+
+    @DeleteMapping("/exit/latest")
+    public Map<String, Object> dismissLatestExit(@RequestParam(required = false) String runId) {
+        boolean dismissed = safeExitOrchestrator.dismissLatestRun(runId);
+        return Map.of("dismissed", dismissed);
+    }
+
+    @PostMapping("/exit/abort")
+    public ResponseEntity<SafeExitRunSnapshot> abortExit() {
+        SafeExitRunSnapshot aborted = safeExitOrchestrator.abortActiveRun("Safe Exit cancelled by trader");
+        return aborted != null ? ResponseEntity.ok(aborted) : ResponseEntity.noContent().build();
     }
 
     @PostMapping("/chaser/{chaserId}/aggressive-fill")
