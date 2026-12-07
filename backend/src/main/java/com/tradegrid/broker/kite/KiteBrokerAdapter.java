@@ -43,6 +43,9 @@ import org.springframework.stereotype.Component;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -50,7 +53,9 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -79,6 +84,11 @@ public class KiteBrokerAdapter implements BrokerAdapter {
 
     private record CachedSpotPrice(BigDecimal price, Instant fetchedAt) {
     }
+
+    private record CachedOrder(BrokerOrder order, Instant updatedAt) {
+    }
+
+    private final Map<String, CachedOrder> realtimeOrderCache = new ConcurrentHashMap<>();
 
     private volatile KiteConnect kiteConnect;
     private volatile KiteTicker kiteTicker;
@@ -234,6 +244,51 @@ public class KiteBrokerAdapter implements BrokerAdapter {
         this.connected = false;
         this.lastFetchedPositions = List.of();
         this.lastFetchedOpenOrders = List.of();
+        this.realtimeOrderCache.clear();
+    }
+
+    public boolean verifyPostbackChecksum(String orderId, String orderTimestamp, String checksum) {
+        if (properties.kite() == null || properties.kite().apiSecret() == null || properties.kite().apiSecret().isBlank()) {
+            return false;
+        }
+        if (orderId == null || orderId.isBlank()
+                || orderTimestamp == null || orderTimestamp.isBlank()
+                || checksum == null || checksum.isBlank()) {
+            return false;
+        }
+        String raw = orderId + orderTimestamp + properties.kite().apiSecret().trim();
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.UTF_8));
+            String expected = HexFormat.of().formatHex(digest);
+            return MessageDigest.isEqual(
+                    expected.getBytes(StandardCharsets.UTF_8),
+                    checksum.trim().toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8)
+            );
+        } catch (NoSuchAlgorithmException e) {
+            return false;
+        }
+    }
+
+    public void ingestRealtimeOrderUpdate(BrokerOrder order) {
+        if (order == null || order.orderId() == null || order.orderId().isBlank()) {
+            return;
+        }
+        Instant now = clock.instant();
+        realtimeOrderCache.compute(order.orderId(), (id, existing) -> {
+            if (existing != null && existing.order().status() != OrderStatus.OPEN && order.status() == OrderStatus.OPEN) {
+                return existing;
+            }
+            return new CachedOrder(order, now);
+        });
+        if (order.status() != OrderStatus.OPEN) {
+            List<BrokerOrder> currentOpen = this.lastFetchedOpenOrders;
+            if (!currentOpen.isEmpty()) {
+                this.lastFetchedOpenOrders = currentOpen.stream()
+                        .filter(o -> !order.orderId().equals(o.orderId()))
+                        .toList();
+            }
+        }
+        Thread.ofVirtual().name("kite-order-sync").start(this::notifyOrderUpdateListeners);
     }
 
     public void addOrderUpdateListener(Runnable listener) {
@@ -499,6 +554,10 @@ public class KiteBrokerAdapter implements BrokerAdapter {
                 if (!isWorkingKiteOrderStatus(o.status)) {
                     continue;
                 }
+                CachedOrder cached = o.orderId != null ? realtimeOrderCache.get(o.orderId) : null;
+                if (cached != null && cached.order().status() != OrderStatus.OPEN) {
+                    continue;
+                }
                 if ((!"NFO".equals(o.exchange) && !"BFO".equals(o.exchange))
                         || (!"NRML".equals(o.product) && !"MIS".equals(o.product))) {
                     continue;
@@ -542,6 +601,18 @@ public class KiteBrokerAdapter implements BrokerAdapter {
 
     @Override
     public Optional<BrokerOrder> fetchOrder(String orderId) {
+        if (orderId == null || orderId.isBlank()) {
+            return Optional.empty();
+        }
+        CachedOrder cached = realtimeOrderCache.get(orderId);
+        if (cached != null) {
+            if (cached.order().status() != OrderStatus.OPEN) {
+                return Optional.of(cached.order());
+            }
+            if (Duration.between(cached.updatedAt(), clock.instant()).toMillis() < 500L) {
+                return Optional.of(cached.order());
+            }
+        }
         KiteConnect client = this.kiteConnect;
         if (!isConnected() || client == null) {
             return Optional.empty();
@@ -558,7 +629,7 @@ public class KiteBrokerAdapter implements BrokerAdapter {
                 case "REJECTED" -> OrderStatus.REJECTED;
                 default -> OrderStatus.OPEN;
             };
-            return Optional.of(new BrokerOrder(
+            BrokerOrder resolved = new BrokerOrder(
                     o.orderId,
                     o.tradingSymbol,
                     Exchange.valueOf(o.exchange),
@@ -571,7 +642,9 @@ public class KiteBrokerAdapter implements BrokerAdapter {
                     mappedStatus,
                     o.statusMessage,
                     o.orderTimestamp != null ? o.orderTimestamp.toInstant() : clock.instant()
-            ));
+            );
+            realtimeOrderCache.put(orderId, new CachedOrder(resolved, clock.instant()));
+            return Optional.of(resolved);
         } catch (KiteException e) {
             log.warn("Kite getOrderHistory error {}: {}", e.code, e.message);
             return Optional.empty();
@@ -635,6 +708,8 @@ public class KiteBrokerAdapter implements BrokerAdapter {
 
         try {
             client.modifyOrder(orderId, params, Constants.VARIETY_REGULAR);
+            realtimeOrderCache.computeIfPresent(orderId, (id, existing) ->
+                    existing.order().status() == OrderStatus.OPEN ? null : existing);
         } catch (KiteException e) {
             throw new IllegalStateException("Kite modifyOrder rejected: " + e.message, e);
         } catch (IOException e) {
@@ -647,6 +722,8 @@ public class KiteBrokerAdapter implements BrokerAdapter {
         KiteConnect client = requireClient();
         try {
             client.cancelOrder(orderId, Constants.VARIETY_REGULAR);
+            realtimeOrderCache.computeIfPresent(orderId, (id, existing) ->
+                    existing.order().status() == OrderStatus.OPEN ? null : existing);
         } catch (KiteException e) {
             throw new IllegalStateException("Kite cancelOrder rejected: " + e.message, e);
         } catch (IOException e) {
@@ -786,7 +863,12 @@ public class KiteBrokerAdapter implements BrokerAdapter {
         ticker.setOnOrderUpdateListener(order -> {
             if (order != null) {
                 log.info("Kite order update: {} {} status={}", order.orderId, order.tradingSymbol, order.status);
-                Thread.ofVirtual().name("kite-order-sync").start(this::notifyOrderUpdateListeners);
+                BrokerOrder mapped = mapSdkOrder(order);
+                if (mapped != null) {
+                    ingestRealtimeOrderUpdate(mapped);
+                } else {
+                    Thread.ofVirtual().name("kite-order-sync").start(this::notifyOrderUpdateListeners);
+                }
             }
         });
 
@@ -832,6 +914,41 @@ public class KiteBrokerAdapter implements BrokerAdapter {
         } catch (NumberFormatException e) {
             return BigDecimal.ZERO;
         }
+    }
+
+    private BrokerOrder mapSdkOrder(Order o) {
+        if (o == null || o.orderId == null || o.orderId.isBlank()) {
+            return null;
+        }
+        if ((!"NFO".equals(o.exchange) && !"BFO".equals(o.exchange))
+                || (!"NRML".equals(o.product) && !"MIS".equals(o.product))
+                || (!"BUY".equals(o.transactionType) && !"SELL".equals(o.transactionType))) {
+            return null;
+        }
+        OrderStatus mappedStatus = switch (o.status != null ? o.status.trim().toUpperCase(Locale.ROOT) : "") {
+            case "COMPLETE" -> OrderStatus.COMPLETE;
+            case "CANCELLED" -> OrderStatus.CANCELLED;
+            case "REJECTED" -> OrderStatus.REJECTED;
+            default -> OrderStatus.OPEN;
+        };
+        BigDecimal price = parseBigDecimal(o.price);
+        if (price.compareTo(BigDecimal.ZERO) <= 0) {
+            price = parseBigDecimal(o.averagePrice);
+        }
+        return new BrokerOrder(
+                o.orderId,
+                o.tradingSymbol,
+                Exchange.valueOf(o.exchange),
+                ProductType.valueOf(o.product),
+                OrderSide.valueOf(o.transactionType),
+                OrderType.LIMIT,
+                price,
+                parseInt(o.quantity),
+                parseInt(o.filledQuantity),
+                mappedStatus,
+                o.statusMessage,
+                o.orderTimestamp != null ? o.orderTimestamp.toInstant() : clock.instant()
+        );
     }
 
     private static boolean isWorkingKiteOrderStatus(String status) {
