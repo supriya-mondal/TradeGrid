@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import type { IndexQuote } from '../types';
 
 interface IndexTickerStripProps {
@@ -9,7 +10,7 @@ const numFmt = new Intl.NumberFormat('en-IN', {
   maximumFractionDigits: 2,
 });
 
-export function IndexTickerStrip({ indices }: IndexTickerStripProps) {
+export const IndexTickerStrip = memo(function IndexTickerStrip({ indices }: IndexTickerStripProps) {
   if (!indices || indices.length === 0) {
     return null;
   }
@@ -35,4 +36,4 @@ export function IndexTickerStrip({ indices }: IndexTickerStripProps) {
       </div>
     </div>
   );
-}
+});

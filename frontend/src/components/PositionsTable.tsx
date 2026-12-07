@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, memo, useState } from 'react';
 import { formatPrice, formatSignedInr } from '../format';
 import type { ManagedPosition, RiskStatusSnapshot } from '../types';
 
@@ -14,12 +14,12 @@ interface PositionsTableProps {
   onAutoLockHedge: (symbol: string) => Promise<void>;
   onClearPaperHistory: () => Promise<void>;
   onSyncPositions: () => Promise<void>;
-  onExitPosition: (symbol: string) => Promise<void>;
+  onExitPosition: (position: ManagedPosition) => void;
 }
 
 type PositionTab = 'OPEN' | 'CLOSED';
 
-export function PositionsTable({
+export const PositionsTable = memo(function PositionsTable({
   positions,
   closedPositions,
   totalRealMtm,
@@ -36,17 +36,6 @@ export function PositionsTable({
   const [activeTab, setActiveTab] = useState<PositionTab>('OPEN');
   const [clearing, setClearing] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const [confirmExitSymbol, setConfirmExitSymbol] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (exitActive) {
-      setConfirmExitSymbol(null);
-      return;
-    }
-    if (confirmExitSymbol && !positions.some((p) => p.tradingSymbol === confirmExitSymbol)) {
-      setConfirmExitSymbol(null);
-    }
-  }, [exitActive, confirmExitSymbol, positions]);
 
   const handleSync = async () => {
     setSyncing(true);
@@ -195,40 +184,15 @@ export function PositionsTable({
                           {!hasFlag && <span className="summary-sub">OK</span>}
                         </td>
                         <td>
-                          {confirmExitSymbol === pos.tradingSymbol ? (
-                            <div style={{ display: 'inline-flex', gap: 4 }}>
-                              <button
-                                type="button"
-                                className="btn btn-danger"
-                                style={{ fontSize: 11, padding: '2px 7px' }}
-                                disabled={exitActive}
-                                onClick={() => {
-                                  setConfirmExitSymbol(null);
-                                  void onExitPosition(pos.tradingSymbol);
-                                }}
-                              >
-                                Confirm Exit
-                              </button>
-                              <button
-                                type="button"
-                                className="btn"
-                                style={{ fontSize: 11, padding: '2px 7px' }}
-                                onClick={() => setConfirmExitSymbol(null)}
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              className="btn btn-danger"
-                              style={{ fontSize: 11, padding: '2px 8px' }}
-                              disabled={exitActive}
-                              onClick={() => setConfirmExitSymbol(pos.tradingSymbol)}
-                            >
-                              Exit
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="btn btn-danger"
+                            style={{ fontSize: 11, padding: '2px 8px' }}
+                            disabled={exitActive}
+                            onClick={() => onExitPosition(pos)}
+                          >
+                            Exit
+                          </button>
                         </td>
                       </tr>
 
@@ -341,4 +305,4 @@ export function PositionsTable({
       )}
     </section>
   );
-}
+});

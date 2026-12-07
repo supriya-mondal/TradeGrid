@@ -73,6 +73,7 @@ public class DashboardController {
     @PostMapping("/refresh")
     public DashboardSnapshotResponse refresh() {
         realMtmEngine.refreshPositions();
+        marketIndexService.refreshOnce();
         return snapshot();
     }
 

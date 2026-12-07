@@ -62,6 +62,7 @@ public class EntryBucketOrchestrator {
         volatile String summary;
         volatile boolean legInAlert;
         volatile boolean cancelRequested;
+        volatile boolean cleared;
         volatile Instant updatedAt;
 
         BucketRuntime(
@@ -321,10 +322,12 @@ public class EntryBucketOrchestrator {
             realMtmEngine.refreshPositions();
 
             if (!waveOk) {
-                if (runtime.cancelRequested) {
-                    markRemainingCancelled(runtime, w + 1);
+                synchronized (runtime) {
+                    if (runtime.status != BucketStatus.HALTED_NEEDS_ATTENTION) {
+                        markRemainingCancelled(runtime, w);
+                    }
                 }
-                return publish(runtime);
+                return finalizeOrPublish(runtime);
             }
         }
 
@@ -360,6 +363,7 @@ public class EntryBucketOrchestrator {
             throw new IllegalArgumentException("Unknown bucket: " + bucketId);
         }
         runtime.cancelRequested = true;
+        chaserService.cancelAllForRun(bucketId, "Bucket cancelled by trader");
         BrokerAdapter broker = brokerRouter.activeAdapter();
 
         List<ExecutionWaveSnapshot> snapshotWaves;
@@ -378,12 +382,67 @@ public class EntryBucketOrchestrator {
         }
 
         synchronized (runtime) {
-            if (runtime.status == BucketStatus.HALTED_NEEDS_ATTENTION || runtime.status == BucketStatus.RUNNING) {
+            if (runtime.status == BucketStatus.HALTED_NEEDS_ATTENTION
+                    || runtime.status == BucketStatus.RUNNING
+                    || runtime.status == BucketStatus.RECOVERY_PAUSED) {
                 markRemainingCancelled(runtime, 0);
             }
         }
         auditService.log(AuditSeverity.WARN, "BUCKET", "Entry Bucket " + bucketId + " cancelled by trader (filled legs retained).");
-        return publish(runtime);
+        return finalizeOrPublish(runtime);
+    }
+
+    public void notifyOrderCancelled(String orderId) {
+        if (orderId == null || orderId.isBlank()) {
+            return;
+        }
+        for (BucketRuntime runtime : List.copyOf(buckets.values())) {
+            boolean matched = false;
+            boolean anyActiveRemaining = false;
+            synchronized (runtime) {
+                for (int w = 0; w < runtime.waves.size(); w++) {
+                    ExecutionWaveSnapshot wave = runtime.waves.get(w);
+                    for (WaveLegSlice slice : wave.legs()) {
+                        if (orderId.equals(slice.orderId())
+                                && (slice.status() == WaveLegStatus.SUBMITTED || slice.status() == WaveLegStatus.CHASING)) {
+                            updateSliceLocked(runtime, w, slice.withUpdated(
+                                    slice.filledQty(), slice.orderId(), slice.chaserId(),
+                                    WaveLegStatus.CANCELLED, slice.retryCount(), "Order cancelled"
+                            ));
+                            matched = true;
+                        }
+                    }
+                }
+                if (!matched) {
+                    continue;
+                }
+                for (ExecutionWaveSnapshot wave : runtime.waves) {
+                    for (WaveLegSlice slice : wave.legs()) {
+                        if (slice.status() == WaveLegStatus.SUBMITTED || slice.status() == WaveLegStatus.CHASING) {
+                            anyActiveRemaining = true;
+                            break;
+                        }
+                    }
+                    if (anyActiveRemaining) {
+                        break;
+                    }
+                }
+                if (!anyActiveRemaining) {
+                    runtime.cancelRequested = true;
+                    markRemainingCancelled(runtime, 0);
+                } else {
+                    runtime.updatedAt = clock.instant();
+                }
+            }
+            if (!anyActiveRemaining) {
+                auditService.log(AuditSeverity.WARN, "BUCKET",
+                        "Entry Bucket " + runtime.bucketId + " cancelled (all orders cancelled).");
+                finalizeOrPublish(runtime);
+            } else {
+                publish(runtime);
+            }
+            return;
+        }
     }
 
     public EntryBucketSnapshot retryHaltedSell(String bucketId) {
@@ -745,6 +804,14 @@ public class EntryBucketOrchestrator {
             return true;
         }
 
+        if (result.status() == ChaserStatus.CANCELLED || runtime.cancelRequested) {
+            updateSlice(runtime, waveIdx, slice.withUpdated(
+                    totalFilled, result.currentOrderId(), result.chaserId(), WaveLegStatus.CANCELLED,
+                    slice.retryCount(), "Cancelled"
+            ));
+            return false;
+        }
+
         haltNeedsAttention(runtime, waveIdx, slice.withUpdated(
                 totalFilled, result.currentOrderId(), result.chaserId(), WaveLegStatus.REJECTED,
                 slice.retryCount(), "Chaser halted: " + result.message()
@@ -907,6 +974,44 @@ public class EntryBucketOrchestrator {
         );
     }
 
+    private static boolean hasAnyFilledQty(BucketRuntime runtime) {
+        for (ExecutionWaveSnapshot wave : runtime.waves) {
+            for (WaveLegSlice slice : wave.legs()) {
+                if (slice.filledQty() > 0 || slice.status() == WaveLegStatus.FILLED) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private EntryBucketSnapshot finalizeOrPublish(BucketRuntime runtime) {
+        EntryBucketSnapshot snapshot;
+        boolean didClear = false;
+        synchronized (runtime) {
+            snapshot = runtime.toSnapshot();
+            if (runtime.status == BucketStatus.CANCELLED && !hasAnyFilledQty(runtime)) {
+                repository.upsertBucket(
+                        snapshot.bucketId(),
+                        snapshot.sequential(),
+                        snapshot.barrierMode().name(),
+                        snapshot.status().name(),
+                        snapshot.summary(),
+                        snapshot.createdAt(),
+                        snapshot.updatedAt()
+                );
+                runtime.cleared = true;
+                buckets.remove(runtime.bucketId, runtime);
+                didClear = true;
+            }
+        }
+        if (didClear) {
+            broadcastSync();
+            return snapshot;
+        }
+        return publish(runtime);
+    }
+
     private EntryBucketSnapshot publish(BucketRuntime runtime) {
         EntryBucketSnapshot snapshot = runtime.toSnapshot();
         repository.upsertBucket(
@@ -918,6 +1023,9 @@ public class EntryBucketOrchestrator {
                 snapshot.createdAt(),
                 snapshot.updatedAt()
         );
+        if (runtime.cleared) {
+            return snapshot;
+        }
         for (Consumer<EntryBucketSnapshot> listener : listeners) {
             listener.accept(snapshot);
         }

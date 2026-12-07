@@ -8,13 +8,22 @@ import { KpiStrip } from './components/KpiStrip';
 import { LiveStatusLog } from './components/LiveStatusLog';
 import { OrdersPage } from './components/OrdersPage';
 import { PaperSeedModal } from './components/PaperSeedModal';
+import { PositionExitModal } from './components/PositionExitModal';
 import { PositionsTable } from './components/PositionsTable';
 import { RecoveryBanner } from './components/RecoveryBanner';
 import { RiskControlBar } from './components/RiskControlBar';
 import { SafeExitProgressBanner } from './components/SafeExitProgressBanner';
 import { StuckShortAlarmModal } from './components/StuckShortAlarmModal';
 import { TopBar } from './components/TopBar';
-import type { ActivePage, ChaserConfig, ExitSequenceMode, FeedSource, OpenOrderDepthView } from './types';
+import type {
+  ActivePage,
+  ChaserConfig,
+  ExitSequenceMode,
+  FeedSource,
+  ManagedPosition,
+  OpenOrderDepthView,
+  OrderDepthRow,
+} from './types';
 import { useTradeStream } from './useTradeStream';
 
 interface AuthNotice {
@@ -22,12 +31,101 @@ interface AuthNotice {
   text: string;
 }
 
+const EMPTY_POSITIONS: ManagedPosition[] = [];
+
+function depthRowsEqual(a: OrderDepthRow[], b: OrderDepthRow[]): boolean {
+  const len = Math.min(3, Math.max(a.length, b.length));
+  if (Math.min(3, a.length) !== Math.min(3, b.length)) return false;
+  for (let i = 0; i < len; i += 1) {
+    if (
+      a[i]?.price !== b[i]?.price ||
+      a[i]?.lots !== b[i]?.lots ||
+      a[i]?.orders !== b[i]?.orders
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function reconcileOpenOrders(
+  prev: OpenOrderDepthView[],
+  incoming: OpenOrderDepthView[],
+): OpenOrderDepthView[] {
+  const prevById = new Map<string, OpenOrderDepthView>();
+  for (const item of prev) {
+    prevById.set(item.orderId, item);
+  }
+
+  let allSame = prev.length === incoming.length;
+  const reconciled = incoming.map((nextItem, index) => {
+    const prevItem = prevById.get(nextItem.orderId);
+    if (!prevItem) {
+      allSame = false;
+      return nextItem;
+    }
+
+    const merged: OpenOrderDepthView = {
+      ...nextItem,
+      price: nextItem.price > 0 ? nextItem.price : prevItem.price,
+      bids: nextItem.bids.length > 0 ? nextItem.bids : prevItem.bids,
+      asks: nextItem.asks.length > 0 ? nextItem.asks : prevItem.asks,
+      totalBidLots: nextItem.bids.length > 0 ? nextItem.totalBidLots : prevItem.totalBidLots,
+      totalAskLots: nextItem.asks.length > 0 ? nextItem.totalAskLots : prevItem.totalAskLots,
+      bestBid: nextItem.bids.length > 0 ? nextItem.bestBid : prevItem.bestBid,
+      bestAsk: nextItem.asks.length > 0 ? nextItem.bestAsk : prevItem.bestAsk,
+      ltp: nextItem.ltp ?? prevItem.ltp,
+    };
+
+    const unchanged =
+      prevItem.price === merged.price &&
+      prevItem.quantity === merged.quantity &&
+      prevItem.filledQty === merged.filledQty &&
+      prevItem.remainingQty === merged.remainingQty &&
+      prevItem.lots === merged.lots &&
+      prevItem.status === merged.status &&
+      prevItem.statusMessage === merged.statusMessage &&
+      prevItem.source === merged.source &&
+      prevItem.bucketId === merged.bucketId &&
+      prevItem.waveLegId === merged.waveLegId &&
+      prevItem.bestBid === merged.bestBid &&
+      prevItem.bestAsk === merged.bestAsk &&
+      prevItem.ltp === merged.ltp &&
+      depthRowsEqual(prevItem.bids, merged.bids) &&
+      depthRowsEqual(prevItem.asks, merged.asks);
+
+    if (unchanged) {
+      if (prev[index]?.orderId !== prevItem.orderId) {
+        allSame = false;
+      }
+      return prevItem;
+    }
+    allSame = false;
+    return merged;
+  });
+
+  return allSame ? prev : reconciled;
+}
+
 export default function App() {
-  const { mtm, auditEvents, safeExitRun, riskStatus, buckets, indices, wsConnected, error, refresh, clearSafeExitRun } =
-    useTradeStream();
+  const {
+    mtm,
+    auditEvents,
+    safeExitRun,
+    riskStatus,
+    buckets,
+    indices,
+    wsConnected,
+    error,
+    refresh,
+    clearSafeExitRun,
+    subscribeDepth,
+    subscribeOrdersChanged,
+  } = useTradeStream();
   const [kiteModalOpen, setKiteModalOpen] = useState(false);
   const [paperModalOpen, setPaperModalOpen] = useState(false);
   const [chaserSettingsOpen, setChaserSettingsOpen] = useState(false);
+  const [exitTargetPosition, setExitTargetPosition] = useState<ManagedPosition | null>(null);
   const [activePage, setActivePage] = useState<ActivePage>('POSITIONS');
   const [openOrders, setOpenOrders] = useState<OpenOrderDepthView[]>([]);
   const [sequenceMode, setSequenceMode] = useState<ExitSequenceMode>('ALL_SHORTS_THEN_ALL_LONGS');
@@ -57,6 +155,7 @@ export default function App() {
 
   const ordersSyncInFlight = useRef(false);
   const ordersSyncPending = useRef(false);
+  const recentlyCancelledIdsRef = useRef<Map<string, number>>(new Map());
 
   const fetchOpenOrders = useCallback(async () => {
     if (ordersSyncInFlight.current) {
@@ -68,7 +167,16 @@ export default function App() {
       const res = await fetch('/api/v1/orders/open');
       if (!res.ok) return;
       const data: OpenOrderDepthView[] = await res.json();
-      setOpenOrders(Array.isArray(data) ? data : []);
+      const now = Date.now();
+      for (const [id, until] of recentlyCancelledIdsRef.current.entries()) {
+        if (until <= now) {
+          recentlyCancelledIdsRef.current.delete(id);
+        }
+      }
+      const list = Array.isArray(data)
+        ? data.filter((o) => (recentlyCancelledIdsRef.current.get(o.orderId) ?? 0) <= now)
+        : [];
+      setOpenOrders((prev) => reconcileOpenOrders(prev, list));
     } catch {
       // ignore transient errors
     } finally {
@@ -80,6 +188,47 @@ export default function App() {
     }
   }, []);
 
+  const handleOrderCancelled = useCallback((orderId: string) => {
+    recentlyCancelledIdsRef.current.set(orderId, Date.now() + 3000);
+    setOpenOrders((prev) => prev.filter((o) => o.orderId !== orderId));
+  }, []);
+
+  const handleOrderModified = useCallback(
+    (
+      orderId: string,
+      updated: { price: number; quantity: number; lots: number; status: string; statusMessage?: string },
+    ) => {
+      if (updated.status === 'COMPLETE' || updated.status === 'CANCELLED' || updated.status === 'REJECTED') {
+        recentlyCancelledIdsRef.current.set(orderId, Date.now() + 3000);
+        setOpenOrders((prev) => prev.filter((o) => o.orderId !== orderId));
+        refresh();
+        return;
+      }
+      setOpenOrders((prev) =>
+        prev.map((o) =>
+          o.orderId === orderId
+            ? {
+                ...o,
+                price: updated.price,
+                quantity: updated.quantity,
+                lots: updated.lots,
+                remainingQty: Math.max(0, updated.quantity - o.filledQty),
+                status: updated.status,
+                statusMessage: updated.statusMessage ?? o.statusMessage,
+              }
+            : o,
+        ),
+      );
+    },
+    [refresh],
+  );
+
+  useEffect(() => {
+    return subscribeOrdersChanged(() => {
+      void fetchOpenOrders();
+    });
+  }, [subscribeOrdersChanged, fetchOpenOrders]);
+
   const exitActive = Boolean(
     safeExitRun &&
       safeExitRun.state !== 'IDLE' &&
@@ -89,25 +238,30 @@ export default function App() {
   );
   const anyBucketChasing = buckets.some((b) => b.status === 'RUNNING');
 
+  const liveMarketClosed = Boolean(mtm && mtm.feedSource === 'LIVE_FEED' && !mtm.marketOpen);
+
   // Sync on initial load, reload, WS reconnect, mode/auth change, or bucket/exit updates
   useEffect(() => {
     void fetchOpenOrders();
   }, [fetchOpenOrders, wsConnected, mtm?.mode, mtm?.kiteConnected, buckets, safeExitRun]);
 
-  // Immediate sync when opening the Orders page + periodic polling
+  // Immediate sync when opening the Orders page + fallback polling (stopped during closed-hours LIVE_FEED unless chasing)
   useEffect(() => {
     void fetchOpenOrders();
+    if (liveMarketClosed && !exitActive && !anyBucketChasing) {
+      return;
+    }
     const intervalMs =
       activePage === 'ORDERS' && (exitActive || anyBucketChasing)
-        ? 500
+        ? 1000
         : activePage === 'ORDERS'
-          ? 2000
+          ? 3000
           : 5000;
     const timer = window.setInterval(() => {
       void fetchOpenOrders();
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [activePage, exitActive, anyBucketChasing, fetchOpenOrders]);
+  }, [activePage, exitActive, anyBucketChasing, liveMarketClosed, fetchOpenOrders]);
 
   // Immediate sync when returning to the browser tab (e.g. after placing/cancelling on Kite app)
   useEffect(() => {
@@ -282,14 +436,12 @@ export default function App() {
     await Promise.all([refresh(), fetchOpenOrders()]);
   };
 
-  const handleExitPosition = async (symbol: string) => {
-    await fetch(`/api/v1/exit/position/${encodeURIComponent(symbol)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: 'GRACEFUL' }),
-    });
+  const handlePositionExitPlaced = useCallback(() => {
+    setExitTargetPosition(null);
+    setActivePage('ORDERS');
+    void fetchOpenOrders();
     refresh();
-  };
+  }, [fetchOpenOrders, refresh]);
 
   const handleAbortSafeExit = async () => {
     await fetch('/api/v1/exit/abort', { method: 'POST' });
@@ -308,7 +460,12 @@ export default function App() {
     }
   };
 
-  const hasOpenPositions = (mtm?.positions ?? []).some((p) => p.netQty !== 0);
+  const handleOrdersRefresh = useCallback(async () => {
+    await fetchOpenOrders();
+    refresh();
+  }, [fetchOpenOrders, refresh]);
+
+  const hasOpenPositions = (mtm?.positions ?? EMPTY_POSITIONS).some((p) => p.netQty !== 0);
 
   return (
     <>
@@ -390,11 +547,12 @@ export default function App() {
           <OrdersPage
             orders={openOrders}
             buckets={buckets}
-            openPositions={mtm?.positions ?? []}
-            onRefresh={async () => {
-              await fetchOpenOrders();
-              refresh();
-            }}
+            openPositions={mtm?.positions ?? EMPTY_POSITIONS}
+            liveMarketClosed={liveMarketClosed}
+            subscribeDepth={subscribeDepth}
+            onOrderModified={handleOrderModified}
+            onOrderCancelled={handleOrderCancelled}
+            onRefresh={handleOrdersRefresh}
           />
         ) : (
           <>
@@ -402,7 +560,8 @@ export default function App() {
 
             <EntryBucketPanel
               buckets={buckets}
-              openPositions={mtm?.positions ?? []}
+              openPositions={mtm?.positions ?? EMPTY_POSITIONS}
+              liveMarketClosed={liveMarketClosed}
               onUpdated={refresh}
             />
 
@@ -410,8 +569,8 @@ export default function App() {
 
             <main className="kite-workspace">
               <PositionsTable
-                positions={mtm?.positions ?? []}
-                closedPositions={mtm?.closedPositions ?? []}
+                positions={mtm?.positions ?? EMPTY_POSITIONS}
+                closedPositions={mtm?.closedPositions ?? EMPTY_POSITIONS}
                 totalRealMtm={mtm?.totalRealMtm ?? 0}
                 totalRealizedPnl={mtm?.totalRealizedPnl ?? 0}
                 isPaperMode={(mtm?.mode ?? 'PAPER') === 'PAPER'}
@@ -421,7 +580,7 @@ export default function App() {
                 onAutoLockHedge={handleAutoLockHedge}
                 onClearPaperHistory={handleClearPaperHistory}
                 onSyncPositions={handleSyncPositions}
-                onExitPosition={handleExitPosition}
+                onExitPosition={setExitTargetPosition}
               />
               <LiveStatusLog events={auditEvents} onClearAll={handleClearAuditLogs} />
             </main>
@@ -433,6 +592,13 @@ export default function App() {
         open={paperModalOpen}
         onClose={() => setPaperModalOpen(false)}
         onUpdated={refresh}
+      />
+
+      <PositionExitModal
+        position={exitTargetPosition}
+        subscribeDepth={subscribeDepth}
+        onClose={() => setExitTargetPosition(null)}
+        onOrderPlaced={handlePositionExitPlaced}
       />
 
       <KiteAuthModal

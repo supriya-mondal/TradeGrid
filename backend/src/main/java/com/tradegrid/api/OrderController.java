@@ -3,16 +3,21 @@ package com.tradegrid.api;
 import com.tradegrid.audit.AuditService;
 import com.tradegrid.broker.BrokerAdapter;
 import com.tradegrid.broker.BrokerRouter;
+import com.tradegrid.broker.kite.KiteBrokerAdapter;
 import com.tradegrid.broker.paper.PaperBrokerAdapter;
 import com.tradegrid.config.TradeGridConstants;
 import com.tradegrid.domain.AuditSeverity;
 import com.tradegrid.domain.BrokerOrder;
 import com.tradegrid.domain.DepthLevel;
 import com.tradegrid.domain.ExecutionMode;
+import com.tradegrid.domain.FeedSource;
 import com.tradegrid.domain.Instrument;
 import com.tradegrid.domain.OrderBookSnapshot;
+import com.tradegrid.domain.OrderRequest;
 import com.tradegrid.domain.OrderSide;
 import com.tradegrid.domain.OrderStatus;
+import com.tradegrid.domain.OrderType;
+import com.tradegrid.domain.ProductType;
 import com.tradegrid.execution.BrokerRateLimiter;
 import com.tradegrid.execution.ChaserProfile;
 import com.tradegrid.execution.ExitMode;
@@ -24,6 +29,7 @@ import com.tradegrid.execution.chaser.ChaserPriceCalculator;
 import com.tradegrid.execution.chaser.ChaserTask;
 import com.tradegrid.execution.chaser.SmartLimitChaserService;
 import com.tradegrid.mtm.RealMtmEngine;
+import com.tradegrid.stream.StreamWebSocketHandler;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -31,6 +37,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.math.BigDecimal;
@@ -95,33 +102,191 @@ public class OrderController {
     ) {
     }
 
+    public record InstrumentDepthView(
+            String tradingSymbol,
+            String exchange,
+            int lotSize,
+            BigDecimal tickSize,
+            int maxLotsPerOrder,
+            List<DepthRow> bids,
+            List<DepthRow> asks,
+            int totalBidLots,
+            int totalAskLots,
+            BigDecimal bestBid,
+            BigDecimal bestAsk,
+            BigDecimal ltp,
+            Instant lastTickAt
+    ) {
+    }
+
+    public record PlaceOrderRequest(
+            String tradingSymbol,
+            ProductType product,
+            OrderSide side,
+            int lots,
+            BigDecimal price,
+            String tag
+    ) {
+    }
+
     private final BrokerRouter brokerRouter;
     private final PaperBrokerAdapter paperBrokerAdapter;
+    private final KiteBrokerAdapter kiteBrokerAdapter;
     private final RealMtmEngine realMtmEngine;
     private final ChaserPriceCalculator priceCalculator;
     private final BrokerRateLimiter rateLimiter;
     private final AuditService auditService;
     private final EntryBucketOrchestrator bucketOrchestrator;
     private final SmartLimitChaserService chaserService;
+    private final StreamWebSocketHandler streamWebSocketHandler;
 
     public OrderController(
             BrokerRouter brokerRouter,
             PaperBrokerAdapter paperBrokerAdapter,
+            KiteBrokerAdapter kiteBrokerAdapter,
             RealMtmEngine realMtmEngine,
             ChaserPriceCalculator priceCalculator,
             BrokerRateLimiter rateLimiter,
             AuditService auditService,
             EntryBucketOrchestrator bucketOrchestrator,
-            SmartLimitChaserService chaserService
+            SmartLimitChaserService chaserService,
+            StreamWebSocketHandler streamWebSocketHandler
     ) {
         this.brokerRouter = brokerRouter;
         this.paperBrokerAdapter = paperBrokerAdapter;
+        this.kiteBrokerAdapter = kiteBrokerAdapter;
         this.realMtmEngine = realMtmEngine;
         this.priceCalculator = priceCalculator;
         this.rateLimiter = rateLimiter;
         this.auditService = auditService;
         this.bucketOrchestrator = bucketOrchestrator;
         this.chaserService = chaserService;
+        this.streamWebSocketHandler = streamWebSocketHandler;
+    }
+
+    @GetMapping("/depth")
+    public InstrumentDepthView instrumentDepth(@RequestParam String symbol) {
+        if (symbol == null || symbol.isBlank()) {
+            throw new IllegalArgumentException("symbol query parameter is required");
+        }
+        String trimmed = symbol.trim();
+        BrokerAdapter broker = brokerRouter.activeAdapter();
+        Instrument inst = broker.findInstrument(trimmed)
+                .orElseThrow(() -> new IllegalArgumentException("Unknown instrument: " + trimmed));
+
+        if (brokerRouter.getFeedSource() == FeedSource.LIVE_FEED && kiteBrokerAdapter.isConnected()) {
+            kiteBrokerAdapter.subscribeDepth(Set.of(inst.token()));
+            if (realMtmEngine.getLatestDepth(inst.token()).isEmpty()) {
+                Map<String, OrderBookSnapshot> fetched = kiteBrokerAdapter.fetchLiveOptionQuotes(List.of(inst));
+                fetched.values().forEach(realMtmEngine::onDepthUpdate);
+            }
+        }
+
+        OrderBookSnapshot depth = realMtmEngine.getLatestDepth(inst.token()).orElse(null);
+        if (depth == null && brokerRouter.getFeedSource() == FeedSource.SIMULATOR) {
+            depth = paperBrokerAdapter.getOrInitQuote(inst);
+        }
+
+        int lotSize = Math.max(1, inst.lotSize());
+        int freezeQty = inst.freezeQty() > 0 ? inst.freezeQty() : TradeGridConstants.freezeLimitFor(inst.underlying());
+        int maxLotsPerOrder = Math.max(1, TradeGridConstants.maxOrderQty(lotSize, freezeQty) / lotSize);
+        BigDecimal tickSize = inst.tickSize() != null ? inst.tickSize() : TradeGridConstants.TICK_SIZE;
+
+        List<DepthRow> bidRows = mapDepthRows(depth != null ? depth.bids() : List.of(), lotSize).stream().limit(3).toList();
+        List<DepthRow> askRows = mapDepthRows(depth != null ? depth.asks() : List.of(), lotSize).stream().limit(3).toList();
+        int totalBidLots = bidRows.stream().mapToInt(DepthRow::lots).sum();
+        int totalAskLots = askRows.stream().mapToInt(DepthRow::lots).sum();
+
+        return new InstrumentDepthView(
+                inst.tradingSymbol(),
+                inst.exchange().name(),
+                lotSize,
+                tickSize,
+                maxLotsPerOrder,
+                bidRows,
+                askRows,
+                totalBidLots,
+                totalAskLots,
+                priceCalculator.extractBestBid(depth),
+                priceCalculator.extractBestAsk(depth),
+                depth != null ? depth.ltp() : null,
+                depth != null ? depth.lastTickAt() : null
+        );
+    }
+
+    @PostMapping
+    public Map<String, Object> placeManualOrder(@RequestBody PlaceOrderRequest request) {
+        if (request == null || request.tradingSymbol() == null || request.tradingSymbol().isBlank()) {
+            throw new IllegalArgumentException("tradingSymbol is required");
+        }
+        if (request.product() == null || request.side() == null) {
+            throw new IllegalArgumentException("product and side are required");
+        }
+        if (request.lots() < 1) {
+            throw new IllegalArgumentException("lots must be >= 1");
+        }
+        if (request.price() == null || request.price().compareTo(BigDecimal.ZERO) <= 0) {
+            throw new IllegalArgumentException("price must be > 0");
+        }
+
+        BrokerAdapter broker = brokerRouter.activeAdapter();
+        Instrument inst = broker.findInstrument(request.tradingSymbol().trim())
+                .orElseThrow(() -> new IllegalArgumentException("Unknown instrument: " + request.tradingSymbol()));
+
+        BigDecimal tickSize = inst.tickSize() != null ? inst.tickSize() : TradeGridConstants.TICK_SIZE;
+        BigDecimal roundedPrice = priceCalculator.roundToTick(request.price(), tickSize);
+        if (inst.lowerCircuit() != null && inst.lowerCircuit().compareTo(BigDecimal.ZERO) > 0
+                && roundedPrice.compareTo(inst.lowerCircuit()) < 0) {
+            roundedPrice = priceCalculator.roundToTick(inst.lowerCircuit(), tickSize);
+        }
+        if (inst.upperCircuit() != null && inst.upperCircuit().compareTo(BigDecimal.ZERO) > 0
+                && roundedPrice.compareTo(inst.upperCircuit()) > 0) {
+            roundedPrice = priceCalculator.roundToTick(inst.upperCircuit(), tickSize);
+        }
+
+        int lotSize = Math.max(1, inst.lotSize());
+        int totalQty = request.lots() * lotSize;
+        int freezeQty = inst.freezeQty() > 0 ? inst.freezeQty() : TradeGridConstants.freezeLimitFor(inst.underlying());
+        int maxOrderQty = TradeGridConstants.maxOrderQty(lotSize, freezeQty);
+        String tag = (request.tag() != null && !request.tag().isBlank()) ? request.tag().trim() : "MANUAL_EXIT";
+
+        List<String> orderIds = new java.util.ArrayList<>();
+        int remaining = totalQty;
+        while (remaining > 0) {
+            int sliceQty = Math.min(remaining, maxOrderQty);
+            rateLimiter.acquire();
+            String orderId = broker.placeOrder(new OrderRequest(
+                    inst.tradingSymbol(),
+                    inst.exchange(),
+                    request.product(),
+                    request.side(),
+                    OrderType.LIMIT,
+                    roundedPrice,
+                    sliceQty,
+                    tag
+            ));
+            orderIds.add(orderId);
+            remaining -= sliceQty;
+        }
+
+        auditService.log(
+                AuditSeverity.INFO,
+                "MANUAL_ORDER",
+                "Placed " + request.side() + " " + request.lots() + "L " + inst.tradingSymbol()
+                        + " @ ₹" + roundedPrice + " (" + orderIds.size() + " order slice(s))"
+        );
+        refreshPositionsFast();
+        streamWebSocketHandler.markOrdersDirty();
+
+        return Map.of(
+                "orderIds", orderIds,
+                "tradingSymbol", inst.tradingSymbol(),
+                "side", request.side().name(),
+                "product", request.product().name(),
+                "price", roundedPrice,
+                "quantity", totalQty,
+                "lots", request.lots()
+        );
     }
 
     @GetMapping("/open")
@@ -230,13 +395,16 @@ public class OrderController {
                 "Modified " + existing.side() + " " + existing.tradingSymbol()
                         + " (" + orderId + ") to ₹" + roundedPrice + " × " + newQty + " qty"
         );
-        realMtmEngine.refreshPositions();
+        refreshPositionsFast();
+        streamWebSocketHandler.markOrdersDirty();
 
         BrokerOrder updated = broker.fetchOrder(orderId).orElse(existing);
+        int updatedLots = Math.max(1, updated.quantity() / Math.max(1, lotSize));
         return Map.of(
                 "orderId", updated.orderId(),
                 "price", updated.price(),
                 "quantity", updated.quantity(),
+                "lots", updatedLots,
                 "status", updated.status().name(),
                 "statusMessage", updated.statusMessage() != null ? updated.statusMessage() : ""
         );
@@ -251,14 +419,29 @@ public class OrderController {
             rateLimiter.acquire();
             broker.cancelOrder(orderId);
             chaserService.cancelByOrderId(orderId, "Cancelled manually from Orders page");
+            bucketOrchestrator.notifyOrderCancelled(orderId);
             auditService.log(
                     AuditSeverity.INFO,
                     "MANUAL_ORDER",
                     "Cancelled order " + orderId + " (" + existing.tradingSymbol() + ")"
             );
-            realMtmEngine.refreshPositions();
+            refreshPositionsFast();
+            streamWebSocketHandler.markOrdersDirty();
         }
         return Map.of("orderId", orderId, "cancelled", true);
+    }
+
+    private void refreshPositionsFast() {
+        if (brokerRouter.getMode() == ExecutionMode.PAPER) {
+            realMtmEngine.refreshPositions();
+        } else {
+            Thread.ofVirtual().name("order-pos-refresh").start(() -> {
+                try {
+                    realMtmEngine.refreshPositions();
+                } catch (RuntimeException ignored) {
+                }
+            });
+        }
     }
 
     private record BucketSliceRef(String bucketId, String waveLegId) {

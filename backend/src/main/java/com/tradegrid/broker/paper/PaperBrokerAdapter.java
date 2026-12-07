@@ -15,6 +15,8 @@ import com.tradegrid.domain.OrderStatus;
 import com.tradegrid.persistence.PaperOrderRepository;
 import com.tradegrid.persistence.PaperPositionRepository;
 import jakarta.annotation.PostConstruct;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -38,6 +40,8 @@ import java.util.function.Consumer;
 @Component
 public class PaperBrokerAdapter implements BrokerAdapter {
 
+    private static final Logger log = LoggerFactory.getLogger(PaperBrokerAdapter.class);
+
     private final PaperPositionRepository positionRepository;
     private final PaperOrderRepository orderRepository;
     private final DefaultInstrumentCatalog catalog;
@@ -46,6 +50,7 @@ public class PaperBrokerAdapter implements BrokerAdapter {
     private final Clock clock;
 
     private final List<Consumer<OrderBookSnapshot>> depthListeners = new CopyOnWriteArrayList<>();
+    private final List<Runnable> orderUpdateListeners = new CopyOnWriteArrayList<>();
     private final Set<Long> subscribedTokens = ConcurrentHashMap.newKeySet();
     private final Map<Long, OrderBookSnapshot> latestDepthByToken = new ConcurrentHashMap<>();
     private final Map<String, PaperScenario> symbolScenarios = new ConcurrentHashMap<>();
@@ -83,7 +88,7 @@ public class PaperBrokerAdapter implements BrokerAdapter {
         this.syntheticGenerator = syntheticGenerator;
         this.kiteBrokerAdapter = kiteBrokerAdapter;
         this.clock = clock;
-        this.simulatorTickIntervalMs = Math.max(200L, Math.min(10000L, initialTickIntervalMs));
+        this.simulatorTickIntervalMs = Math.max(50L, Math.min(10000L, initialTickIntervalMs));
         this.lastSyntheticTickAt = clock.instant();
     }
 
@@ -112,7 +117,7 @@ public class PaperBrokerAdapter implements BrokerAdapter {
     }
 
     public void setSimulatorTickIntervalMs(long ms) {
-        this.simulatorTickIntervalMs = Math.max(200L, Math.min(10000L, ms));
+        this.simulatorTickIntervalMs = Math.max(50L, Math.min(10000L, ms));
     }
 
     public int getSimulatorMaxTickStep() {
@@ -137,8 +142,17 @@ public class PaperBrokerAdapter implements BrokerAdapter {
     public List<BrokerPosition> fetchOpenPositions() {
         return positionRepository.findAll().stream()
                 .map(row -> {
-                    Instrument inst = catalog.findBySymbol(row.tradingSymbol())
-                            .orElseThrow(() -> new IllegalStateException("Unknown instrument: " + row.tradingSymbol()));
+                    Optional<Instrument> instOpt = catalog.resolveOrRegisterFallback(
+                            row.tradingSymbol(),
+                            row.exchange(),
+                            row.instrumentToken()
+                    );
+                    if (instOpt.isEmpty()) {
+                        log.warn("Skipping persisted paper position with unresolvable instrument: symbol={}, exchange={}",
+                                row.tradingSymbol(), row.exchange());
+                        return null;
+                    }
+                    Instrument inst = instOpt.get();
                     int buyQty = row.buyQty() > 0 || row.sellQty() > 0 ? row.buyQty() : (row.netQty() > 0 ? row.netQty() : 0);
                     int sellQty = row.buyQty() > 0 || row.sellQty() > 0 ? row.sellQty() : (row.netQty() < 0 ? Math.abs(row.netQty()) : 0);
                     BigDecimal buyAvg = row.buyAvg() != null && row.buyAvg().compareTo(BigDecimal.ZERO) > 0
@@ -162,12 +176,19 @@ public class PaperBrokerAdapter implements BrokerAdapter {
                             inst
                     );
                 })
+                .filter(java.util.Objects::nonNull)
                 .toList();
     }
 
     @Override
     public List<BrokerOrder> fetchOpenOrders() {
-        return orderRepository.findOpenOrders();
+        List<BrokerOrder> openOrders = orderRepository.findOpenOrders();
+        for (BrokerOrder order : openOrders) {
+            if (catalog.findBySymbol(order.tradingSymbol()).isEmpty()) {
+                catalog.resolveOrRegisterFallback(order.tradingSymbol(), order.exchange().name(), 0L);
+            }
+        }
+        return openOrders;
     }
 
     @Override
@@ -189,6 +210,22 @@ public class PaperBrokerAdapter implements BrokerAdapter {
     @Override
     public void addDepthListener(Consumer<OrderBookSnapshot> listener) {
         depthListeners.add(listener);
+    }
+
+    public void addOrderUpdateListener(Runnable listener) {
+        if (listener != null) {
+            orderUpdateListeners.add(listener);
+        }
+    }
+
+    private void notifyOrderUpdateListeners() {
+        for (Runnable listener : orderUpdateListeners) {
+            try {
+                listener.run();
+            } catch (RuntimeException ex) {
+                log.debug("Paper order update listener error: {}", ex.getMessage());
+            }
+        }
     }
 
     @Override
@@ -215,6 +252,7 @@ public class PaperBrokerAdapter implements BrokerAdapter {
         if (!rejected) {
             tryMatchOrder(order);
         }
+        notifyOrderUpdateListeners();
         return orderId;
     }
 
@@ -241,6 +279,7 @@ public class PaperBrokerAdapter implements BrokerAdapter {
                 existing.placedAt()
         );
         tryMatchOrder(updated);
+        notifyOrderUpdateListeners();
     }
 
     @Override
@@ -254,6 +293,7 @@ public class PaperBrokerAdapter implements BrokerAdapter {
             return;
         }
         orderRepository.updateOrder(orderId, existing.price(), existing.quantity(), existing.filledQty(), OrderStatus.CANCELLED, "Cancelled in paper mode");
+        notifyOrderUpdateListeners();
     }
 
     @Override
@@ -335,6 +375,7 @@ public class PaperBrokerAdapter implements BrokerAdapter {
         symbolScenarios.clear();
         globalScenario = PaperScenario.NORMAL;
         syntheticGenerator.clearAnchors();
+        notifyOrderUpdateListeners();
     }
 
     public OrderBookSnapshot getOrInitQuote(Instrument inst) {
@@ -375,7 +416,7 @@ public class PaperBrokerAdapter implements BrokerAdapter {
         matchOpenOrdersForToken(snapshot != null ? snapshot.instrumentToken() : 0L);
     }
 
-    @Scheduled(fixedDelay = 250L)
+    @Scheduled(fixedDelayString = "${tradegrid.paper.tick-poll-ms:50}")
     public void emitSyntheticTicks() {
         if (!useSimulatorFeed || subscribedTokens.isEmpty()) {
             return;
@@ -518,7 +559,8 @@ public class PaperBrokerAdapter implements BrokerAdapter {
                     clock.instant()
             ));
         } else {
-            Instrument inst = catalog.findBySymbol(order.tradingSymbol()).orElseThrow();
+            Instrument inst = catalog.resolveOrRegisterFallback(order.tradingSymbol(), order.exchange().name(), 0L)
+                    .orElseThrow(() -> new IllegalStateException("Unknown instrument: " + order.tradingSymbol()));
             int buyQty = order.side() == OrderSide.BUY ? remaining : 0;
             int sellQty = order.side() == OrderSide.SELL ? remaining : 0;
             BigDecimal buyAvg = order.side() == OrderSide.BUY ? fillPrice.setScale(2, RoundingMode.HALF_UP) : BigDecimal.ZERO;
@@ -550,6 +592,7 @@ public class PaperBrokerAdapter implements BrokerAdapter {
                 }
             }
         });
+        notifyOrderUpdateListeners();
     }
 
     private static BigDecimal firstValidPrice(List<DepthLevel> levels) {

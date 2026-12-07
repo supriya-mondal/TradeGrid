@@ -6,6 +6,7 @@ import com.tradegrid.config.TradeGridConstants;
 import com.tradegrid.config.TradeGridProperties;
 import com.tradegrid.domain.BrokerOrder;
 import com.tradegrid.domain.BrokerPosition;
+import com.tradegrid.domain.DepthLevel;
 import com.tradegrid.domain.Exchange;
 import com.tradegrid.domain.ExecutionMode;
 import com.tradegrid.domain.Instrument;
@@ -22,6 +23,7 @@ import com.tradegrid.persistence.KiteSessionRepository;
 import com.zerodhatech.kiteconnect.KiteConnect;
 import com.zerodhatech.kiteconnect.kitehttp.exceptions.KiteException;
 import com.zerodhatech.kiteconnect.utils.Constants;
+import com.zerodhatech.models.Depth;
 import com.zerodhatech.models.LTPQuote;
 import com.zerodhatech.models.OHLCQuote;
 import com.zerodhatech.models.Order;
@@ -29,6 +31,7 @@ import com.zerodhatech.models.OrderParams;
 import com.zerodhatech.models.OrderResponse;
 import com.zerodhatech.models.Position;
 import com.zerodhatech.models.Profile;
+import com.zerodhatech.models.Quote;
 import com.zerodhatech.models.Tick;
 import com.zerodhatech.models.User;
 import com.zerodhatech.ticker.KiteTicker;
@@ -329,6 +332,89 @@ public class KiteBrokerAdapter implements BrokerAdapter {
         }
     }
 
+    public Map<String, OrderBookSnapshot> fetchLiveOptionQuotes(List<Instrument> instruments) {
+        KiteConnect client = this.kiteConnect;
+        if (!isConnected() || client == null || instruments == null || instruments.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Instrument> byQuoteKey = new java.util.LinkedHashMap<>();
+        for (Instrument inst : instruments) {
+            if (inst != null && inst.exchange() != null && inst.tradingSymbol() != null) {
+                byQuoteKey.put(inst.exchange().name() + ":" + inst.tradingSymbol(), inst);
+            }
+        }
+        if (byQuoteKey.isEmpty()) {
+            return Map.of();
+        }
+        String[] keys = byQuoteKey.keySet().toArray(String[]::new);
+        Instant now = clock.instant();
+        Map<String, OrderBookSnapshot> result = new java.util.LinkedHashMap<>();
+
+        try {
+            Map<String, Quote> quotes = client.getQuote(keys);
+            if (quotes != null) {
+                for (Map.Entry<String, Instrument> entry : byQuoteKey.entrySet()) {
+                    Quote q = quotes.get(entry.getKey());
+                    if (q != null && q.lastPrice > 0) {
+                        Instrument inst = entry.getValue();
+                        List<DepthLevel> bids = mapSdkDepth(q.depth != null ? q.depth.buy : null);
+                        List<DepthLevel> asks = mapSdkDepth(q.depth != null ? q.depth.sell : null);
+                        BigDecimal ltp = BigDecimal.valueOf(q.lastPrice).setScale(2, RoundingMode.HALF_UP);
+                        result.put(inst.tradingSymbol(), new OrderBookSnapshot(
+                                inst.token(), inst.tradingSymbol(), bids, asks, ltp, now
+                        ));
+                    }
+                }
+            }
+        } catch (Exception | KiteException e) {
+            log.debug("Failed to fetch Kite full quotes: {}", e.getMessage());
+        }
+
+        if (result.size() < byQuoteKey.size()) {
+            List<String> missingKeys = byQuoteKey.entrySet().stream()
+                    .filter(e -> !result.containsKey(e.getValue().tradingSymbol()))
+                    .map(Map.Entry::getKey)
+                    .toList();
+            if (!missingKeys.isEmpty()) {
+                try {
+                    Map<String, LTPQuote> ltpQuotes = client.getLTP(missingKeys.toArray(String[]::new));
+                    if (ltpQuotes != null) {
+                        for (String key : missingKeys) {
+                            LTPQuote lq = ltpQuotes.get(key);
+                            if (lq != null && lq.lastPrice > 0) {
+                                Instrument inst = byQuoteKey.get(key);
+                                BigDecimal ltp = BigDecimal.valueOf(lq.lastPrice).setScale(2, RoundingMode.HALF_UP);
+                                result.put(inst.tradingSymbol(), new OrderBookSnapshot(
+                                        inst.token(), inst.tradingSymbol(), List.of(), List.of(), ltp, now
+                                ));
+                            }
+                        }
+                    }
+                } catch (Exception | KiteException e) {
+                    log.debug("Failed to fetch Kite LTP quotes: {}", e.getMessage());
+                }
+            }
+        }
+        return result;
+    }
+
+    private static List<DepthLevel> mapSdkDepth(List<Depth> entries) {
+        if (entries == null || entries.isEmpty()) {
+            return List.of();
+        }
+        int limit = Math.min(TradeGridConstants.MAX_DEPTH_LEVELS, entries.size());
+        List<DepthLevel> levels = new ArrayList<>(limit);
+        for (int i = 0; i < limit; i++) {
+            Depth d = entries.get(i);
+            if (d == null) {
+                continue;
+            }
+            BigDecimal price = BigDecimal.valueOf(d.getPrice()).setScale(2, RoundingMode.HALF_UP);
+            levels.add(new DepthLevel(price, d.getQuantity(), d.getOrders()));
+        }
+        return List.copyOf(levels);
+    }
+
     @Override
     public ExecutionMode getMode() {
         return ExecutionMode.LIVE;
@@ -404,9 +490,13 @@ public class KiteBrokerAdapter implements BrokerAdapter {
             if (allOrders == null) {
                 return List.of();
             }
+            Map<String, BrokerOrder> previousById = new java.util.HashMap<>();
+            for (BrokerOrder prev : this.lastFetchedOpenOrders) {
+                previousById.put(prev.orderId(), prev);
+            }
             List<BrokerOrder> open = new ArrayList<>();
             for (Order o : allOrders) {
-                if (!"OPEN".equalsIgnoreCase(o.status) && !"TRIGGER PENDING".equalsIgnoreCase(o.status)) {
+                if (!isWorkingKiteOrderStatus(o.status)) {
                     continue;
                 }
                 if ((!"NFO".equals(o.exchange) && !"BFO".equals(o.exchange))
@@ -416,6 +506,13 @@ public class KiteBrokerAdapter implements BrokerAdapter {
                 if (catalog.findBySymbol(o.tradingSymbol).isEmpty()) {
                     resolveInstrument(o.tradingSymbol, o.exchange, 0L);
                 }
+                BigDecimal parsedPrice = parseBigDecimal(o.price);
+                if (parsedPrice.compareTo(BigDecimal.ZERO) <= 0) {
+                    BrokerOrder prev = previousById.get(o.orderId);
+                    if (prev != null && prev.price() != null && prev.price().compareTo(BigDecimal.ZERO) > 0) {
+                        parsedPrice = prev.price();
+                    }
+                }
                 open.add(new BrokerOrder(
                         o.orderId,
                         o.tradingSymbol,
@@ -423,7 +520,7 @@ public class KiteBrokerAdapter implements BrokerAdapter {
                         ProductType.valueOf(o.product),
                         OrderSide.valueOf(o.transactionType),
                         OrderType.LIMIT,
-                        parseBigDecimal(o.price),
+                        parsedPrice,
                         parseInt(o.quantity),
                         parseInt(o.filledQuantity),
                         OrderStatus.OPEN,
@@ -718,48 +815,7 @@ public class KiteBrokerAdapter implements BrokerAdapter {
     }
 
     private Instrument resolveInstrument(String symbol, String exchangeStr, long token) {
-        Optional<Instrument> existing = catalog.findBySymbol(symbol);
-        if (existing.isPresent()) {
-            return existing.get();
-        }
-        if ((!"NFO".equals(exchangeStr) && !"BFO".equals(exchangeStr))
-                || (!symbol.endsWith("CE") && !symbol.endsWith("PE"))) {
-            return null;
-        }
-        String underlying = extractUnderlying(symbol);
-        if (underlying == null) {
-            return null;
-        }
-        OptionType optionType = symbol.endsWith("CE") ? OptionType.CE : OptionType.PE;
-        Instrument dynamic = new Instrument(
-                token,
-                symbol,
-                Exchange.valueOf(exchangeStr),
-                underlying,
-                BigDecimal.ZERO,
-                LocalDate.now(clock).plusDays(7),
-                optionType,
-                defaultLotSize(underlying),
-                KiteTickMapper.defaultFreezeQty(underlying),
-                TradeGridConstants.TICK_SIZE,
-                TradeGridConstants.DEFAULT_UPPER_CIRCUIT,
-                TradeGridConstants.DEFAULT_LOWER_CIRCUIT
-        );
-        catalog.register(dynamic);
-        return dynamic;
-    }
-
-    private static String extractUnderlying(String symbol) {
-        for (String u : List.of("MIDCPNIFTY", "BANKNIFTY", "FINNIFTY", "NIFTY", "SENSEX", "BANKEX")) {
-            if (symbol.startsWith(u)) {
-                return u;
-            }
-        }
-        return null;
-    }
-
-    private static int defaultLotSize(String underlying) {
-        return TradeGridConstants.lotSizeFor(underlying);
+        return catalog.resolveOrRegisterFallback(symbol, exchangeStr, token).orElse(null);
     }
 
     private static long parseToken(String tokenStr) {
@@ -776,6 +832,17 @@ public class KiteBrokerAdapter implements BrokerAdapter {
         } catch (NumberFormatException e) {
             return BigDecimal.ZERO;
         }
+    }
+
+    private static boolean isWorkingKiteOrderStatus(String status) {
+        if (status == null) {
+            return false;
+        }
+        return switch (status.trim().toUpperCase()) {
+            case "OPEN", "TRIGGER PENDING", "OPEN PENDING", "VALIDATION PENDING",
+                 "PUT ORDER REQ RECEIVED", "MODIFY PENDING", "MODIFY VALIDATION PENDING", "UPDATE" -> true;
+            default -> false;
+        };
     }
 
     private static int parseInt(String val) {

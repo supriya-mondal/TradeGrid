@@ -30,6 +30,7 @@ public class MarketIndexService {
     private final Map<String, BigDecimal> paperPrices = new ConcurrentHashMap<>();
     private final List<Consumer<List<IndexQuote>>> listeners = new CopyOnWriteArrayList<>();
     private volatile List<IndexQuote> latestQuotes = List.of();
+    private volatile boolean closedHoursLiveFetched = false;
 
     public MarketIndexService(KiteBrokerAdapter kiteBrokerAdapter, Clock clock) {
         this(kiteBrokerAdapter, null, clock);
@@ -54,20 +55,62 @@ public class MarketIndexService {
         return latestQuotes;
     }
 
-    @Scheduled(fixedDelay = TradeGridConstants.INDEX_TICKER_REFRESH_MS)
+    public void refreshOnce() {
+        this.closedHoursLiveFetched = false;
+        refreshAndBroadcast();
+    }
+
+    @Scheduled(fixedDelayString = "${tradegrid.mtm.index-ticker-refresh-ms:1000}")
     public void refreshAndBroadcast() {
-        List<IndexQuote> next = refreshQuotes();
-        for (Consumer<List<IndexQuote>> listener : listeners) {
-            listener.accept(next);
+        boolean liveFeed = brokerRouter != null && brokerRouter.getFeedSource() == FeedSource.LIVE_FEED;
+        boolean marketOpen = MarketHours.isMarketOpen(clock.instant());
+        if (liveFeed && !marketOpen) {
+            if (closedHoursLiveFetched) {
+                return;
+            }
+            if (!kiteBrokerAdapter.isConnected() && !latestQuotes.isEmpty()) {
+                return;
+            }
         }
+        List<IndexQuote> previous = this.latestQuotes;
+        List<IndexQuote> next = refreshQuotes();
+        if (quotesChanged(previous, next)) {
+            for (Consumer<List<IndexQuote>> listener : listeners) {
+                listener.accept(next);
+            }
+        }
+    }
+
+    private static boolean quotesChanged(List<IndexQuote> prev, List<IndexQuote> next) {
+        if (prev == null || prev.size() != next.size()) {
+            return true;
+        }
+        for (int i = 0; i < prev.size(); i++) {
+            IndexQuote a = prev.get(i);
+            IndexQuote b = next.get(i);
+            if (!a.symbol().equals(b.symbol())
+                    || a.lastPrice().compareTo(b.lastPrice()) != 0
+                    || a.change().compareTo(b.change()) != 0
+                    || a.changePct().compareTo(b.changePct()) != 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private List<IndexQuote> refreshQuotes() {
         Instant now = clock.instant();
         boolean liveFeed = brokerRouter != null && brokerRouter.getFeedSource() == FeedSource.LIVE_FEED;
-        Map<String, IndexQuote> live = (liveFeed && kiteBrokerAdapter.isConnected() && MarketHours.isMarketOpen(now))
+        boolean marketOpen = MarketHours.isMarketOpen(now);
+        boolean shouldFetchLive = liveFeed && kiteBrokerAdapter.isConnected() && (marketOpen || !closedHoursLiveFetched);
+        Map<String, IndexQuote> live = shouldFetchLive
                 ? kiteBrokerAdapter.fetchLiveIndexQuotes(TradeGridConstants.INDEX_TICKERS)
                 : Map.of();
+        if (liveFeed && !marketOpen && kiteBrokerAdapter.isConnected() && !live.isEmpty()) {
+            closedHoursLiveFetched = true;
+        } else if (!liveFeed || marketOpen) {
+            closedHoursLiveFetched = false;
+        }
 
         List<IndexQuote> quotes = new ArrayList<>(TradeGridConstants.INDEX_TICKERS.size());
         for (TradeGridConstants.IndexTickerSpec spec : TradeGridConstants.INDEX_TICKERS) {

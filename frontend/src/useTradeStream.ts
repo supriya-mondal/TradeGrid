@@ -4,6 +4,7 @@ import type {
   DashboardSnapshotResponse,
   EntryBucketSnapshot,
   IndexQuote,
+  LiveDepthSnapshot,
   MtmSnapshot,
   RiskStatusSnapshot,
   SafeExitRunSnapshot,
@@ -19,8 +20,48 @@ interface StreamEnvelope {
     | 'RISK_UPDATE'
     | 'BUCKET_UPDATE'
     | 'BUCKETS_SYNC'
-    | 'INDEX_QUOTES';
+    | 'INDEX_QUOTES'
+    | 'DEPTH_UPDATES'
+    | 'ORDERS_CHANGED';
   payload: unknown;
+}
+
+function indexQuotesEqual(a: IndexQuote[], b: IndexQuote[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].symbol !== b[i].symbol ||
+      a[i].lastPrice !== b[i].lastPrice ||
+      a[i].change !== b[i].change ||
+      a[i].changePct !== b[i].changePct
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function closedLiveMtmEqual(a: MtmSnapshot | null, b: MtmSnapshot): boolean {
+  if (!a) return false;
+  if (
+    a.feedSource !== 'LIVE_FEED' ||
+    a.marketOpen ||
+    b.feedSource !== 'LIVE_FEED' ||
+    b.marketOpen
+  ) {
+    return false;
+  }
+  return (
+    a.mode === b.mode &&
+    a.brokerConnected === b.brokerConnected &&
+    a.kiteConnected === b.kiteConnected &&
+    a.sessionStatus === b.sessionStatus &&
+    a.totalRealMtm === b.totalRealMtm &&
+    a.totalRealizedPnl === b.totalRealizedPnl &&
+    JSON.stringify(a.feedHealth) === JSON.stringify(b.feedHealth) &&
+    JSON.stringify(a.positions) === JSON.stringify(b.positions) &&
+    JSON.stringify(a.closedPositions) === JSON.stringify(b.closedPositions)
+  );
 }
 
 export function useTradeStream() {
@@ -33,6 +74,22 @@ export function useTradeStream() {
   const [wsConnected, setWsConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const retryCount = useRef(0);
+  const depthSubscribersRef = useRef<Set<(updates: LiveDepthSnapshot[]) => void>>(new Set());
+  const ordersChangedSubscribersRef = useRef<Set<() => void>>(new Set());
+
+  const subscribeDepth = useCallback((listener: (updates: LiveDepthSnapshot[]) => void) => {
+    depthSubscribersRef.current.add(listener);
+    return () => {
+      depthSubscribersRef.current.delete(listener);
+    };
+  }, []);
+
+  const subscribeOrdersChanged = useCallback((listener: () => void) => {
+    ordersChangedSubscribersRef.current.add(listener);
+    return () => {
+      ordersChangedSubscribersRef.current.delete(listener);
+    };
+  }, []);
 
   const fetchSnapshot = useCallback(async () => {
     try {
@@ -73,7 +130,8 @@ export function useTradeStream() {
         try {
           const msg: StreamEnvelope = JSON.parse(event.data);
           if (msg.type === 'MTM_SNAPSHOT') {
-            setMtm(msg.payload as MtmSnapshot);
+            const incoming = msg.payload as MtmSnapshot;
+            setMtm((prev) => (closedLiveMtmEqual(prev, incoming) ? prev : incoming));
           } else if (msg.type === 'AUDIT_EVENT') {
             const incoming = msg.payload as AuditEvent;
             setAuditEvents((prev) => {
@@ -89,7 +147,10 @@ export function useTradeStream() {
           } else if (msg.type === 'SAFE_EXIT_CLEARED') {
             setSafeExitRun(null);
           } else if (msg.type === 'RISK_UPDATE') {
-            setRiskStatus(msg.payload as RiskStatusSnapshot);
+            const incoming = msg.payload as RiskStatusSnapshot;
+            setRiskStatus((prev) =>
+              prev && JSON.stringify(prev) === JSON.stringify(incoming) ? prev : incoming,
+            );
           } else if (msg.type === 'BUCKET_UPDATE') {
             const incoming = msg.payload as EntryBucketSnapshot;
             setBuckets((prev) => {
@@ -104,7 +165,15 @@ export function useTradeStream() {
           } else if (msg.type === 'BUCKETS_SYNC') {
             setBuckets((msg.payload as EntryBucketSnapshot[]) ?? []);
           } else if (msg.type === 'INDEX_QUOTES') {
-            setIndices((msg.payload as IndexQuote[]) ?? []);
+            const incoming = (msg.payload as IndexQuote[]) ?? [];
+            setIndices((prev) => (indexQuotesEqual(prev, incoming) ? prev : incoming));
+          } else if (msg.type === 'DEPTH_UPDATES') {
+            const updates = (msg.payload as LiveDepthSnapshot[]) ?? [];
+            if (updates.length > 0) {
+              depthSubscribersRef.current.forEach((cb) => cb(updates));
+            }
+          } else if (msg.type === 'ORDERS_CHANGED') {
+            ordersChangedSubscribersRef.current.forEach((cb) => cb());
           }
         } catch {
           // ignore malformed frame
@@ -138,5 +207,18 @@ export function useTradeStream() {
 
   const clearSafeExitRun = useCallback(() => setSafeExitRun(null), []);
 
-  return { mtm, auditEvents, safeExitRun, riskStatus, buckets, indices, wsConnected, error, refresh: fetchSnapshot, clearSafeExitRun };
+  return {
+    mtm,
+    auditEvents,
+    safeExitRun,
+    riskStatus,
+    buckets,
+    indices,
+    wsConnected,
+    error,
+    refresh: fetchSnapshot,
+    clearSafeExitRun,
+    subscribeDepth,
+    subscribeOrdersChanged,
+  };
 }

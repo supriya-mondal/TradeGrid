@@ -6,8 +6,10 @@ import com.tradegrid.broker.kite.KiteBrokerAdapter;
 import com.tradegrid.domain.AuditSeverity;
 import com.tradegrid.domain.BrokerOrder;
 import com.tradegrid.domain.SessionStatus;
+import com.tradegrid.mtm.MarketIndexService;
 import com.tradegrid.mtm.RealMtmEngine;
 import com.tradegrid.persistence.SessionStateRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
@@ -27,6 +29,7 @@ public class StartupReconciler {
     private final RealMtmEngine realMtmEngine;
     private final SessionStateRepository sessionStateRepository;
     private final AuditService auditService;
+    private final MarketIndexService marketIndexService;
 
     public StartupReconciler(
             BrokerRouter brokerRouter,
@@ -35,11 +38,24 @@ public class StartupReconciler {
             SessionStateRepository sessionStateRepository,
             AuditService auditService
     ) {
+        this(brokerRouter, kiteBrokerAdapter, realMtmEngine, sessionStateRepository, auditService, null);
+    }
+
+    @Autowired
+    public StartupReconciler(
+            BrokerRouter brokerRouter,
+            KiteBrokerAdapter kiteBrokerAdapter,
+            RealMtmEngine realMtmEngine,
+            SessionStateRepository sessionStateRepository,
+            AuditService auditService,
+            MarketIndexService marketIndexService
+    ) {
         this.brokerRouter = brokerRouter;
         this.kiteBrokerAdapter = kiteBrokerAdapter;
         this.realMtmEngine = realMtmEngine;
         this.sessionStateRepository = sessionStateRepository;
         this.auditService = auditService;
+        this.marketIndexService = marketIndexService;
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -51,6 +67,9 @@ public class StartupReconciler {
                     "BROKER_AUTH",
                     "Restored encrypted Kite session for user " + kiteBrokerAdapter.getUserId()
             );
+            if (marketIndexService != null) {
+                marketIndexService.refreshOnce();
+            }
         }
 
         realMtmEngine.refreshPositions();

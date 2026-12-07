@@ -8,6 +8,10 @@ server:
 spring:
   application:
     name: trade-grid
+  task:
+    scheduling:
+      pool:
+        size: ${SCHEDULER_POOL_SIZE:6}
   datasource:
     url: ${DB_URL:jdbc:sqlite:./data/tradegrid.db}
     driver-class-name: org.sqlite.JDBC
@@ -22,3 +26,15 @@ tradegrid:
     token-encryption-secret: ${KITE_TOKEN_ENCRYPTION_SECRET:}
   cors:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://127.0.0.1:5173,http://localhost:9091,http://127.0.0.1:9091}
+  stream:
+    coalesce-interval-ms: ${STREAM_COALESCE_INTERVAL_MS:50}
+  mtm:
+    stale-threshold-ms: ${MTM_STALE_THRESHOLD_MS:3000}
+    watchdog-interval-ms: ${MTM_WATCHDOG_INTERVAL_MS:500}
+    live-position-sync-ms: ${LIVE_POSITION_SYNC_MS:3000}
+    index-ticker-refresh-ms: ${INDEX_TICKER_REFRESH_MS:400}
+  risk:
+    eval-interval-ms: ${RISK_EVAL_INTERVAL_MS:100}
+  paper:
+    synthetic-tick-interval-ms: ${PAPER_SYNTHETIC_TICK_INTERVAL_MS:500}
+    tick-poll-ms: ${PAPER_TICK_POLL_MS:50}

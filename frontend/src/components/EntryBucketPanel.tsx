@@ -14,6 +14,7 @@ import type {
 interface EntryBucketPanelProps {
   buckets: EntryBucketSnapshot[];
   openPositions: ManagedPosition[];
+  liveMarketClosed?: boolean;
   onUpdated: () => void;
 }
 
@@ -32,7 +33,7 @@ const DEFAULT_LEGS: DraftLeg[] = [
     tradingSymbol: 'NIFTY27000CE',
     product: 'NRML',
     side: 'BUY',
-    lots: 30,
+    lots: 1,
     desiredLimitPrice: '43.00',
   },
   {
@@ -40,7 +41,7 @@ const DEFAULT_LEGS: DraftLeg[] = [
     tradingSymbol: 'NIFTY26000CE',
     product: 'NRML',
     side: 'SELL',
-    lots: 30,
+    lots: 1,
     desiredLimitPrice: '128.00',
   },
 ];
@@ -48,6 +49,7 @@ const DEFAULT_LEGS: DraftLeg[] = [
 export const EntryBucketPanel = memo(function EntryBucketPanel({
   buckets,
   openPositions,
+  liveMarketClosed = false,
   onUpdated,
 }: EntryBucketPanelProps) {
   const dupDialogRef = useRef<HTMLDialogElement>(null);
@@ -68,6 +70,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [quotesBySymbol, setQuotesBySymbol] = useState<Record<string, InstrumentQuote>>({});
   const [submitting, setSubmitting] = useState(false);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!builderOpen || underlyings.length > 0) return;
@@ -160,12 +163,17 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
     };
 
     loadQuotes();
+    if (liveMarketClosed) {
+      return () => {
+        disposed = true;
+      };
+    }
     const timer = window.setInterval(loadQuotes, 2500);
     return () => {
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [builderOpen, legSymbolsKey]);
+  }, [builderOpen, legSymbolsKey, liveMarketClosed]);
 
   useEffect(() => {
     if (!builderOpen || legs.length === 0) return;
@@ -274,16 +282,30 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
         ? chainInstruments.find((i) => i.strike === atmStrike && i.optionType === 'CE')
         : undefined) ?? chainInstruments[0];
     const fallbackSym = defaultInst?.tradingSymbol ?? 'NIFTY25500PE';
+    const existingQuote = quotesBySymbol[fallbackSym];
+    const initialPx = existingQuote?.ltp ?? existingQuote?.bestAsk ?? existingQuote?.bestBid;
     const nextLeg: DraftLeg = {
       id: `leg-${Date.now()}`,
       tradingSymbol: fallbackSym,
       product: 'NRML',
       side: 'BUY',
-      lots: 5,
-      desiredLimitPrice: '50.00',
+      lots: 1,
+      desiredLimitPrice: initialPx != null && initialPx > 0 ? initialPx.toFixed(2) : '50.00',
     };
     setLegs((prev) => [...prev, nextLeg]);
     warnIfDuplicates([nextLeg]);
+    if (!existingQuote) {
+      fetch(`/api/v1/instruments/quotes?symbols=${encodeURIComponent(fallbackSym)}`)
+        .then((res) => (res.ok ? res.json() : []))
+        .then((items: InstrumentQuote[]) => {
+          if (Array.isArray(items) && items.length > 0) {
+            const q = items[0];
+            setQuotesBySymbol((prev) => ({ ...prev, [q.tradingSymbol]: q }));
+            applyQuotePriceForLeg(nextLeg.id, nextLeg.side, q);
+          }
+        })
+        .catch(() => {});
+    }
   };
 
   const removeLeg = (id: string) => {
@@ -300,9 +322,17 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
     warnIfDuplicates([{ ...leg, side: nextSide }]);
   };
 
-  const applyQuotePriceForLeg = (legId: string, side: 'BUY' | 'SELL', quote: InstrumentQuote | undefined) => {
+  const applyQuotePriceForLeg = (
+    legId: string,
+    side: 'BUY' | 'SELL',
+    quote: InstrumentQuote | undefined,
+    preferredPrice?: number | null,
+  ) => {
     if (!quote) return;
-    const price = side === 'BUY' ? (quote.bestAsk ?? quote.ltp) : (quote.bestBid ?? quote.ltp);
+    const price =
+      preferredPrice ??
+      (quote.ltp != null && quote.ltp > 0 ? quote.ltp : null) ??
+      (side === 'BUY' ? quote.bestAsk : quote.bestBid);
     if (price != null && price > 0) {
       updateLeg(legId, 'desiredLimitPrice', price.toFixed(2));
     }
@@ -312,7 +342,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
     updateLeg(leg.id, 'tradingSymbol', nextSymbol);
     warnIfDuplicates([{ ...leg, tradingSymbol: nextSymbol }]);
     const existing = quotesBySymbol[nextSymbol];
-    if (existing) {
+    if (existing && existing.ltp != null && existing.ltp > 0) {
       applyQuotePriceForLeg(leg.id, leg.side, existing);
       return;
     }
@@ -328,20 +358,6 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
     } catch {
       // ignore quote lookup errors
     }
-  };
-
-  const loadPreset30Lot = () => {
-    setSelectedUnderlying('NIFTY');
-    const niftyInfo = underlyings.find((u) => u.underlying === 'NIFTY');
-    if (niftyInfo) {
-      setSelectedExpiry(niftyInfo.expiries[0] ?? '');
-      setAtmInput(niftyInfo.atmStrike ? String(niftyInfo.atmStrike) : '26000');
-    } else {
-      setSelectedExpiry('');
-      setAtmInput('26000');
-    }
-    setLegs(DEFAULT_LEGS);
-    warnIfDuplicates(DEFAULT_LEGS);
   };
 
   const handleToggleBuilder = () => {
@@ -395,8 +411,13 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
   };
 
   const handleCancelBucket = async (bucketId: string) => {
-    await fetch(`/api/v1/buckets/${encodeURIComponent(bucketId)}/cancel`, { method: 'POST' });
-    onUpdated();
+    setCancellingId(bucketId);
+    try {
+      await fetch(`/api/v1/buckets/${encodeURIComponent(bucketId)}/cancel`, { method: 'POST' });
+      onUpdated();
+    } finally {
+      setCancellingId((prev) => (prev === bucketId ? null : prev));
+    }
   };
 
   const handleRetrySell = async (bucketId: string) => {
@@ -501,9 +522,6 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
             </div>
 
             <div className="basket-quick-actions">
-              <button type="button" className="btn" onClick={loadPreset30Lot}>
-                30L Spread
-              </button>
               <button type="button" className="btn" onClick={addLeg}>
                 + Add Leg
               </button>
@@ -581,17 +599,35 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
                     />
                     {(() => {
                       const q = quotesBySymbol[leg.tradingSymbol];
-                      const targetPx = q ? (isBuy ? (q.bestAsk ?? q.ltp) : (q.bestBid ?? q.ltp)) : null;
-                      if (!q || targetPx == null) return null;
+                      if (!q) return null;
+                      const ltpPx = q.ltp != null && q.ltp > 0 ? q.ltp : null;
+                      const bookPx = isBuy ? q.bestAsk : q.bestBid;
+                      const showBook = bookPx != null && bookPx > 0 && bookPx !== ltpPx;
+                      if (ltpPx == null && !showBook) return null;
+                      const tooltip = `LTP ${formatPrice(q.ltp)} / Bid ${formatPrice(q.bestBid)} / Ask ${formatPrice(q.bestAsk)} — Click to fill`;
                       return (
-                        <button
-                          type="button"
-                          className="quote-fill-btn num"
-                          title={`Bid ${formatPrice(q.bestBid)} / Ask ${formatPrice(q.bestAsk)} / LTP ${formatPrice(q.ltp)} — Click to fill`}
-                          onClick={() => applyQuotePriceForLeg(leg.id, leg.side, q)}
-                        >
-                          {isBuy ? 'Ask' : 'Bid'} {formatPrice(targetPx)}
-                        </button>
+                        <>
+                          {ltpPx != null && (
+                            <button
+                              type="button"
+                              className="quote-fill-btn num"
+                              title={tooltip}
+                              onClick={() => applyQuotePriceForLeg(leg.id, leg.side, q, ltpPx)}
+                            >
+                              LTP {formatPrice(ltpPx)}
+                            </button>
+                          )}
+                          {showBook && (
+                            <button
+                              type="button"
+                              className="quote-fill-btn num"
+                              title={tooltip}
+                              onClick={() => applyQuotePriceForLeg(leg.id, leg.side, q, bookPx)}
+                            >
+                              {isBuy ? 'Ask' : 'Bid'} {formatPrice(bookPx)}
+                            </button>
+                          )}
+                        </>
                       );
                     })()}
                   </div>
@@ -696,9 +732,10 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
                       <button
                         type="button"
                         className="btn"
+                        disabled={cancellingId === bucket.bucketId}
                         onClick={() => handleCancelBucket(bucket.bucketId)}
                       >
-                        Cancel
+                        {cancellingId === bucket.bucketId ? 'Cancelling...' : 'Cancel'}
                       </button>
                     )}
                     {!isRunning && (

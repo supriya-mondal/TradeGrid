@@ -151,4 +151,24 @@ The right-hand **Activity Log** records every order, price chase, risk trigger, 
 - **Stale-Feed Pause:** Automated exits pause automatically if live price updates stop for more than 3 seconds.
 - **Restart Protection:** If the backend restarts while triggers or baskets were active, it wakes up in **`RECOVERY_PAUSED`** so nothing trades unexpectedly until you click **Resume**.
 
+---
+
+## 5. Tuning Speed & Safety Thresholds (`application.yml`)
+
+All live-tick speeds, sync intervals, and safety thresholds live in `backend/src/main/resources/application.yml` and can be changed there or overridden via environment variables (for example in your `.env` file on a VM):
+
+| Setting in `application.yml` | Env Variable | Default | Plain-English Meaning |
+| --- | --- | --- | --- |
+| `tradegrid.stream.coalesce-interval-ms` | `STREAM_COALESCE_INTERVAL_MS` | `50` | **UI live push speed.** How often (in ms) the backend pushes updated MTM, order-book depth, and order changes over WebSocket to your browser. Lower = snappier live ticks (like your broker); higher = less network/CPU traffic. |
+| `tradegrid.mtm.stale-threshold-ms` | `MTM_STALE_THRESHOLD_MS` | `3000` | **Feed Stale timeout.** If no price tick arrives for an open position within this many milliseconds (3 seconds by default), TradeGrid marks it **`FEED STALE`** and pauses automated exits so you aren't exited on frozen prices. |
+| `tradegrid.mtm.watchdog-interval-ms` | `MTM_WATCHDOG_INTERVAL_MS` | `500` | **Feed health check frequency.** How often TradeGrid checks whether any open position has gone stale or recovered. |
+| `tradegrid.mtm.live-position-sync-ms` | `LIVE_POSITION_SYNC_MS` | `3000` | **Kite positions backup sync.** In `LIVE` mode, how often TradeGrid polls Kite's positions API in the background (in addition to instant order-update events) to catch any trades placed directly on the Kite app/web. |
+| `tradegrid.mtm.index-ticker-refresh-ms` | `INDEX_TICKER_REFRESH_MS` | `1000` | **Top index strip speed.** How often **NIFTY 50**, **SENSEX**, **BANKNIFTY**, and **INDIA VIX** in the top ticker strip refresh. |
+| `tradegrid.risk.eval-interval-ms` | `RISK_EVAL_INTERVAL_MS` | `100` | **Auto-exit trigger check speed.** How often TradeGrid checks your live MTM against your Profit Target, Loss Limit, and Lock & Trail rules. |
+| `tradegrid.paper.synthetic-tick-interval-ms` | `PAPER_SYNTHETIC_TICK_INTERVAL_MS` | `500` | **Simulator price speed.** When using **`Sim`** mode, how often simulated option prices move. Increase (e.g. `2000`) for slower, calmer practice ticks. |
+| `tradegrid.paper.tick-poll-ms` | `PAPER_TICK_POLL_MS` | `50` | **Simulator tick loop wakeup.** How often the simulator checks if it is time to emit the next simulated tick (controls responsiveness when you change simulator speed in the UI). |
+| `spring.task.scheduling.pool.size` | `SCHEDULER_POOL_SIZE` | `6` | **Background worker threads.** Number of threads running scheduled tasks in parallel so slow broker HTTP calls (like fetching Kite positions/indices) never stall fast WebSocket price pushes. |
+
+---
+
 For technical details, lot-size charts, and exact rule specifications, see [docs/USER_GUIDE.md](docs/USER_GUIDE.md).

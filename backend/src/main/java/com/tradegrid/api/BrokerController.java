@@ -7,6 +7,7 @@ import com.tradegrid.config.TradeGridProperties;
 import com.tradegrid.domain.AuditSeverity;
 import com.tradegrid.domain.ExecutionMode;
 import com.tradegrid.domain.FeedSource;
+import com.tradegrid.mtm.MarketIndexService;
 import com.tradegrid.mtm.RealMtmEngine;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -39,6 +40,7 @@ public class BrokerController {
     private final KiteBrokerAdapter kiteBrokerAdapter;
     private final BrokerRouter brokerRouter;
     private final RealMtmEngine realMtmEngine;
+    private final MarketIndexService marketIndexService;
     private final AuditService auditService;
     private final TradeGridProperties properties;
 
@@ -46,12 +48,14 @@ public class BrokerController {
             KiteBrokerAdapter kiteBrokerAdapter,
             BrokerRouter brokerRouter,
             RealMtmEngine realMtmEngine,
+            MarketIndexService marketIndexService,
             AuditService auditService,
             TradeGridProperties properties
     ) {
         this.kiteBrokerAdapter = kiteBrokerAdapter;
         this.brokerRouter = brokerRouter;
         this.realMtmEngine = realMtmEngine;
+        this.marketIndexService = marketIndexService;
         this.auditService = auditService;
         this.properties = properties;
     }
@@ -86,6 +90,7 @@ public class BrokerController {
             String userId = kiteBrokerAdapter.completeLoginWithRequestToken(requestToken);
             auditService.log(AuditSeverity.INFO, "BROKER_AUTH", "Kite Connect authenticated for user " + userId);
             realMtmEngine.markDirty();
+            marketIndexService.refreshOnce();
 
             URI successUri = UriComponentsBuilder.fromUriString(frontendBase)
                     .queryParam("kite_auth", "success")
@@ -117,6 +122,7 @@ public class BrokerController {
         } else {
             realMtmEngine.markDirty();
         }
+        marketIndexService.refreshOnce();
 
         return status();
     }

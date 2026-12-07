@@ -163,12 +163,30 @@ public class InstrumentController {
             return List.of();
         }
         String mode = brokerRouter.getMode().name();
-        return symbols.stream()
+        List<Instrument> resolved = symbols.stream()
                 .filter(Objects::nonNull)
                 .map(String::trim)
                 .filter(s -> !s.isEmpty())
                 .distinct()
-                .map(sym -> catalog.findBySymbol(sym).map(inst -> {
+                .map(sym -> catalog.findBySymbol(sym).orElse(null))
+                .filter(Objects::nonNull)
+                .toList();
+        if (brokerRouter.getFeedSource() == FeedSource.LIVE_FEED && kiteBrokerAdapter.isConnected() && !resolved.isEmpty()) {
+            java.util.Set<Long> tokens = resolved.stream()
+                    .map(Instrument::token)
+                    .collect(java.util.stream.Collectors.toSet());
+            kiteBrokerAdapter.subscribeDepth(tokens);
+
+            List<Instrument> missing = resolved.stream()
+                    .filter(inst -> realMtmEngine.getLatestDepth(inst.token()).isEmpty())
+                    .toList();
+            if (!missing.isEmpty()) {
+                java.util.Map<String, OrderBookSnapshot> fetched = kiteBrokerAdapter.fetchLiveOptionQuotes(missing);
+                fetched.values().forEach(realMtmEngine::onDepthUpdate);
+            }
+        }
+        return resolved.stream()
+                .map(inst -> {
                     OrderBookSnapshot depth = realMtmEngine.getLatestDepth(inst.token()).orElse(null);
                     if (depth == null && brokerRouter.getFeedSource() == FeedSource.SIMULATOR) {
                         depth = paperBrokerAdapter.getOrInitQuote(inst);
@@ -177,8 +195,7 @@ public class InstrumentController {
                     BigDecimal bestAsk = firstValidPrice(depth != null ? depth.asks() : null);
                     BigDecimal ltp = depth != null ? depth.ltp() : null;
                     return new InstrumentQuoteItem(inst.tradingSymbol(), bestBid, bestAsk, ltp, mode);
-                }).orElse(null))
-                .filter(Objects::nonNull)
+                })
                 .toList();
     }
 

@@ -50,10 +50,13 @@ public class RealMtmEngine {
     private final long staleThresholdMs;
 
     private final Map<Long, OrderBookSnapshot> latestDepth = new ConcurrentHashMap<>();
+    private final Set<Long> dirtyDepthTokens = ConcurrentHashMap.newKeySet();
     private final List<BrokerPosition> cachedPositions = new CopyOnWriteArrayList<>();
     private final AtomicReference<SessionStatus> sessionStatus = new AtomicReference<>(SessionStatus.ACTIVE);
     private final AtomicBoolean dirty = new AtomicBoolean(true);
     private volatile boolean lastFeedHealthy = true;
+    private volatile boolean lastMarketOpen = true;
+    private volatile String lastFeedIssueKey = "";
 
     public RealMtmEngine(
             Clock clock,
@@ -101,6 +104,9 @@ public class RealMtmEngine {
 
     @Scheduled(fixedDelayString = "${tradegrid.mtm.live-position-sync-ms:5000}")
     public void syncLiveBrokerPositions() {
+        if (!MarketHours.isMarketOpen(clock.instant())) {
+            return;
+        }
         if (brokerRouter.getMode() == ExecutionMode.LIVE && brokerRouter.isKiteConnected()) {
             try {
                 refreshPositions();
@@ -115,7 +121,24 @@ public class RealMtmEngine {
             return;
         }
         latestDepth.put(snapshot.instrumentToken(), snapshot);
+        dirtyDepthTokens.add(snapshot.instrumentToken());
         dirty.set(true);
+    }
+
+    public List<OrderBookSnapshot> consumeDirtyDepthSnapshots() {
+        if (dirtyDepthTokens.isEmpty()) {
+            return List.of();
+        }
+        List<OrderBookSnapshot> updates = new ArrayList<>();
+        for (Long token : List.copyOf(dirtyDepthTokens)) {
+            if (dirtyDepthTokens.remove(token)) {
+                OrderBookSnapshot snap = latestDepth.get(token);
+                if (snap != null) {
+                    updates.add(snap);
+                }
+            }
+        }
+        return updates;
     }
 
     public Optional<OrderBookSnapshot> getLatestDepth(long instrumentToken) {
@@ -158,6 +181,7 @@ public class RealMtmEngine {
 
     public void clearDepthCache() {
         latestDepth.clear();
+        dirtyDepthTokens.clear();
         dirty.set(true);
     }
 
@@ -292,24 +316,38 @@ public class RealMtmEngine {
     @Scheduled(fixedDelayString = "${tradegrid.mtm.watchdog-interval-ms:500}")
     public void feedWatchdog() {
         MtmSnapshot snapshot = evaluateSnapshot();
+        boolean marketOpen = snapshot.marketOpen();
+        boolean liveFeedClosed = snapshot.feedSource() == com.tradegrid.domain.FeedSource.LIVE_FEED && !marketOpen;
         boolean currentlyHealthy = snapshot.feedHealth().healthy();
-        if (currentlyHealthy != lastFeedHealthy) {
+        String issueKey = snapshot.feedHealth().staleSymbols() + "|" + snapshot.feedHealth().indeterminateAskSymbols();
+
+        boolean healthChanged = currentlyHealthy != lastFeedHealthy;
+        boolean marketChanged = marketOpen != lastMarketOpen;
+        boolean issueChanged = !issueKey.equals(lastFeedIssueKey);
+
+        if (healthChanged) {
             lastFeedHealthy = currentlyHealthy;
-            if (!currentlyHealthy) {
-                auditService.log(
-                        AuditSeverity.WARN,
-                        "FEED_HEALTH",
-                        "Feed stale or indeterminate Ask detected: stale=" + snapshot.feedHealth().staleSymbols()
-                                + ", noAsk=" + snapshot.feedHealth().indeterminateAskSymbols()
-                );
-            } else {
-                auditService.log(
-                        AuditSeverity.INFO,
-                        "FEED_HEALTH",
-                        "Market depth feed recovered and is LIVE"
-                );
+            if (!liveFeedClosed) {
+                if (!currentlyHealthy) {
+                    auditService.log(
+                            AuditSeverity.WARN,
+                            "FEED_HEALTH",
+                            "Feed stale or indeterminate Ask detected: stale=" + snapshot.feedHealth().staleSymbols()
+                                    + ", noAsk=" + snapshot.feedHealth().indeterminateAskSymbols()
+                    );
+                } else {
+                    auditService.log(
+                            AuditSeverity.INFO,
+                            "FEED_HEALTH",
+                            "Market depth feed recovered and is LIVE"
+                    );
+                }
             }
         }
-        dirty.set(true);
+        lastMarketOpen = marketOpen;
+        lastFeedIssueKey = issueKey;
+        if (healthChanged || marketChanged || issueChanged) {
+            dirty.set(true);
+        }
     }
 }

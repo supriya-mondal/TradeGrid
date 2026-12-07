@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { formatIstTime, formatSignedInr } from '../format';
 import type { MtmSnapshot, RiskStatusSnapshot } from '../types';
 
@@ -6,7 +7,7 @@ interface KpiStripProps {
   riskStatus: RiskStatusSnapshot | null;
 }
 
-export function KpiStrip({ mtm, riskStatus }: KpiStripProps) {
+export const KpiStrip = memo(function KpiStrip({ mtm, riskStatus }: KpiStripProps) {
   const realMtm = mtm?.totalRealMtm ?? 0;
   const realized = mtm?.totalRealizedPnl ?? 0;
   const separated = Boolean(riskStatus && !riskStatus.policy.includeExcludedInMtm);
@@ -45,4 +46,4 @@ export function KpiStrip({ mtm, riskStatus }: KpiStripProps) {
       </div>
     </section>
   );
-}
+});

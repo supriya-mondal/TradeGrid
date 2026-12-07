@@ -2,7 +2,10 @@ package com.tradegrid.stream;
 
 import tools.jackson.databind.ObjectMapper;
 import com.tradegrid.audit.AuditService;
+import com.tradegrid.broker.kite.KiteBrokerAdapter;
+import com.tradegrid.broker.paper.PaperBrokerAdapter;
 import com.tradegrid.domain.AuditEvent;
+import com.tradegrid.domain.OrderBookSnapshot;
 import com.tradegrid.execution.SafeExitRunSnapshot;
 import com.tradegrid.execution.bucket.EntryBucketOrchestrator;
 import com.tradegrid.execution.bucket.EntryBucketSnapshot;
@@ -25,8 +28,10 @@ import org.springframework.web.socket.handler.TextWebSocketHandler;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @Component
 public class StreamWebSocketHandler extends TextWebSocketHandler {
@@ -40,7 +45,10 @@ public class StreamWebSocketHandler extends TextWebSocketHandler {
     private final GlobalRiskEvaluator riskEvaluator;
     private final EntryBucketOrchestrator bucketOrchestrator;
     private final MarketIndexService marketIndexService;
+    private final KiteBrokerAdapter kiteBrokerAdapter;
+    private final PaperBrokerAdapter paperBrokerAdapter;
     private final ObjectMapper objectMapper;
+    private final AtomicBoolean ordersDirty = new AtomicBoolean(false);
 
     public StreamWebSocketHandler(
             RealMtmEngine realMtmEngine,
@@ -49,6 +57,8 @@ public class StreamWebSocketHandler extends TextWebSocketHandler {
             GlobalRiskEvaluator riskEvaluator,
             EntryBucketOrchestrator bucketOrchestrator,
             MarketIndexService marketIndexService,
+            KiteBrokerAdapter kiteBrokerAdapter,
+            PaperBrokerAdapter paperBrokerAdapter,
             ObjectMapper objectMapper
     ) {
         this.realMtmEngine = realMtmEngine;
@@ -57,6 +67,8 @@ public class StreamWebSocketHandler extends TextWebSocketHandler {
         this.riskEvaluator = riskEvaluator;
         this.bucketOrchestrator = bucketOrchestrator;
         this.marketIndexService = marketIndexService;
+        this.kiteBrokerAdapter = kiteBrokerAdapter;
+        this.paperBrokerAdapter = paperBrokerAdapter;
         this.objectMapper = objectMapper;
     }
 
@@ -70,6 +82,12 @@ public class StreamWebSocketHandler extends TextWebSocketHandler {
         bucketOrchestrator.addListener(this::broadcastBucketUpdate);
         bucketOrchestrator.addSyncListener(this::broadcastBucketsSync);
         marketIndexService.addListener(this::broadcastIndexQuotes);
+        kiteBrokerAdapter.addOrderUpdateListener(this::markOrdersDirty);
+        paperBrokerAdapter.addOrderUpdateListener(this::markOrdersDirty);
+    }
+
+    public void markOrdersDirty() {
+        ordersDirty.set(true);
     }
 
     @Override
@@ -98,13 +116,22 @@ public class StreamWebSocketHandler extends TextWebSocketHandler {
         sessions.remove(session);
     }
 
-    @Scheduled(fixedDelayString = "${tradegrid.stream.coalesce-interval-ms:200}")
+    @Scheduled(fixedDelayString = "${tradegrid.stream.coalesce-interval-ms:50}")
     public void pushCoalescedMtm() {
-        if (sessions.isEmpty() || !realMtmEngine.consumeDirty()) {
+        if (sessions.isEmpty()) {
             return;
         }
-        MtmSnapshot snapshot = realMtmEngine.evaluateSnapshot();
-        broadcast(new StreamMessage<>("MTM_SNAPSHOT", snapshot));
+        if (realMtmEngine.consumeDirty()) {
+            MtmSnapshot snapshot = realMtmEngine.evaluateSnapshot();
+            broadcast(new StreamMessage<>("MTM_SNAPSHOT", snapshot));
+        }
+        List<OrderBookSnapshot> depthUpdates = realMtmEngine.consumeDirtyDepthSnapshots();
+        if (!depthUpdates.isEmpty()) {
+            broadcast(new StreamMessage<>("DEPTH_UPDATES", depthUpdates));
+        }
+        if (ordersDirty.getAndSet(false)) {
+            broadcast(new StreamMessage<>("ORDERS_CHANGED", Map.of("ts", System.currentTimeMillis())));
+        }
     }
 
     private void broadcastAuditEvent(AuditEvent event) {

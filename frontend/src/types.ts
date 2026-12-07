@@ -237,6 +237,37 @@ export interface OrderDepthRow {
   orders: number;
 }
 
+export interface LiveDepthLevel {
+  price: number;
+  quantity: number;
+  orders: number;
+}
+
+export interface LiveDepthSnapshot {
+  instrumentToken: number;
+  tradingSymbol: string;
+  bids: LiveDepthLevel[];
+  asks: LiveDepthLevel[];
+  ltp: number;
+  lastTickAt: string | null;
+}
+
+export interface InstrumentDepthView {
+  tradingSymbol: string;
+  exchange: 'NFO' | 'BFO';
+  lotSize: number;
+  tickSize: number;
+  maxLotsPerOrder: number;
+  bids: OrderDepthRow[];
+  asks: OrderDepthRow[];
+  totalBidLots: number;
+  totalAskLots: number;
+  bestBid: number | null;
+  bestAsk: number | null;
+  ltp: number | null;
+  lastTickAt: string | null;
+}
+
 export interface OpenOrderDepthView {
   orderId: string;
   tradingSymbol: string;
