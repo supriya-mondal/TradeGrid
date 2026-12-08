@@ -501,7 +501,9 @@ public class KiteBrokerAdapter implements BrokerAdapter {
                     continue;
                 }
                 BigDecimal avgPrice = BigDecimal.valueOf(p.averagePrice);
-                BigDecimal realised = p.realised != null ? BigDecimal.valueOf(p.realised) : BigDecimal.ZERO;
+                BigDecimal realised = resolveRealisedPnl(p);
+                BigDecimal buyPrice = p.buyPrice != null ? BigDecimal.valueOf(p.buyPrice) : BigDecimal.ZERO;
+                BigDecimal sellPrice = p.sellPrice != null ? BigDecimal.valueOf(p.sellPrice) : BigDecimal.ZERO;
 
                 BrokerPosition bp = new BrokerPosition(
                         p.tradingSymbol,
@@ -513,8 +515,8 @@ public class KiteBrokerAdapter implements BrokerAdapter {
                         realised,
                         p.buyQuantity,
                         p.sellQuantity,
-                        BigDecimal.valueOf(p.buyPrice),
-                        BigDecimal.valueOf(p.sellPrice),
+                        buyPrice,
+                        sellPrice,
                         inst
                 );
                 if (scopeFilter.isManagedPosition(bp)) {
@@ -647,10 +649,10 @@ public class KiteBrokerAdapter implements BrokerAdapter {
             return Optional.of(resolved);
         } catch (KiteException e) {
             log.warn("Kite getOrderHistory error {}: {}", e.code, e.message);
-            return Optional.empty();
+            return cached != null ? Optional.of(cached.order()) : Optional.empty();
         } catch (Exception e) {
             log.error("Failed to fetch Kite order {}", orderId, e);
-            return Optional.empty();
+            return cached != null ? Optional.of(cached.order()) : Optional.empty();
         }
     }
 
@@ -659,12 +661,19 @@ public class KiteBrokerAdapter implements BrokerAdapter {
         if (instrumentTokens == null || instrumentTokens.isEmpty()) {
             return;
         }
-        subscribedTokens.addAll(instrumentTokens);
+        ArrayList<Long> newlyAdded = new ArrayList<>();
+        for (Long token : instrumentTokens) {
+            if (token != null && subscribedTokens.add(token)) {
+                newlyAdded.add(token);
+            }
+        }
+        if (newlyAdded.isEmpty()) {
+            return;
+        }
         KiteTicker ticker = this.kiteTicker;
         if (ticker != null && ticker.isConnectionOpen()) {
-            ArrayList<Long> tokenList = new ArrayList<>(instrumentTokens);
-            ticker.subscribe(tokenList);
-            ticker.setMode(tokenList, KiteTicker.modeFull);
+            ticker.subscribe(newlyAdded);
+            ticker.setMode(newlyAdded, KiteTicker.modeFull);
         }
     }
 
@@ -708,6 +717,7 @@ public class KiteBrokerAdapter implements BrokerAdapter {
 
         try {
             client.modifyOrder(orderId, params, Constants.VARIETY_REGULAR);
+            log.info("Kite modified order {} to price={} qty={}", orderId, newPrice, newQuantity);
             realtimeOrderCache.computeIfPresent(orderId, (id, existing) ->
                     existing.order().status() == OrderStatus.OPEN ? null : existing);
         } catch (KiteException e) {
@@ -914,6 +924,35 @@ public class KiteBrokerAdapter implements BrokerAdapter {
         } catch (NumberFormatException e) {
             return BigDecimal.ZERO;
         }
+    }
+
+    static BigDecimal resolveRealisedPnl(Position p) {
+        if (p == null) {
+            return BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        }
+        if (p.realised != null && Math.abs(p.realised) > 1e-6) {
+            return BigDecimal.valueOf(p.realised).setScale(2, RoundingMode.HALF_UP);
+        }
+        if (p.netQuantity == 0) {
+            if (p.pnl != null && Math.abs(p.pnl) > 1e-6) {
+                return BigDecimal.valueOf(p.pnl).setScale(2, RoundingMode.HALF_UP);
+            }
+            if (p.sellValue != null && p.buyValue != null && (p.buyQuantity > 0 || p.sellQuantity > 0)) {
+                return BigDecimal.valueOf(p.sellValue - p.buyValue).setScale(2, RoundingMode.HALF_UP);
+            }
+            if (p.buyQuantity > 0 && p.sellQuantity > 0 && p.buyPrice != null && p.sellPrice != null) {
+                int closedQty = Math.min(p.buyQuantity, p.sellQuantity);
+                return BigDecimal.valueOf(p.sellPrice - p.buyPrice)
+                        .multiply(BigDecimal.valueOf(closedQty))
+                        .setScale(2, RoundingMode.HALF_UP);
+            }
+        } else if (p.buyQuantity > 0 && p.sellQuantity > 0 && p.buyPrice != null && p.sellPrice != null) {
+            int closedQty = Math.min(p.buyQuantity, p.sellQuantity);
+            return BigDecimal.valueOf(p.sellPrice - p.buyPrice)
+                    .multiply(BigDecimal.valueOf(closedQty))
+                    .setScale(2, RoundingMode.HALF_UP);
+        }
+        return BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
     }
 
     private BrokerOrder mapSdkOrder(Order o) {

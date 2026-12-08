@@ -391,6 +391,18 @@ body {
   gap: 3px;
 }
 
+.summary-item-divider {
+  padding-left: 28px;
+  border-left: 1px solid var(--border);
+}
+
+@media (max-width: 640px) {
+  .summary-item-divider {
+    padding-left: 0;
+    border-left: none;
+  }
+}
+
 .summary-label {
   font-size: 11px;
   color: var(--text-muted);

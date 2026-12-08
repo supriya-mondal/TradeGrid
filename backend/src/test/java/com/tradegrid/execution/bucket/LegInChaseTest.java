@@ -120,7 +120,7 @@ class LegInChaseTest {
         WaveLegSlice restingSell = orchestrator.findBucket(initial.bucketId()).orElseThrow()
                 .waves().get(0).legs().get(1);
 
-        // Trigger Chase Now -> cancels resting ₹125.00 Sell and hands to ChaserTask @ Best Bid ₹118.00
+        // Trigger Chase Now -> modifies resting ₹125.00 Sell in place @ Best Bid ₹118.00 (without cancelling)
         boolean triggered = orchestrator.chaseLeg(initial.bucketId(), restingSell.waveLegId());
         assertThat(triggered).isTrue();
 
@@ -133,6 +133,83 @@ class LegInChaseTest {
         assertThat(completed.waves().get(0).legs().get(1).chaserId()).isNotBlank();
         assertThat(completed.waves().get(0).legs().get(1).limitPrice()).isEqualByComparingTo("118.00");
         assertThat(completed.waves().get(1).status()).isEqualTo(WaveStatus.COMPLETED);
+        assertThat(broker.cancelledOrderIds).isEmpty();
+        assertThat(broker.modifiedOrderIds).contains(restingSell.orderId());
+    }
+
+    @Test
+    void chaseNowAdoptsExistingOrderInPlaceEvenWhenFetchOrderTransientlyMisses() throws Exception {
+        Clock clock = Clock.systemUTC();
+        LegInBroker broker = new LegInBroker(clock);
+        when(brokerRouter.activeAdapter()).thenReturn(broker);
+        when(settingsRepository.load()).thenReturn(ChaserConfig.defaults());
+        when(realMtmEngine.getLatestDepth(100001L)).thenReturn(Optional.of(new OrderBookSnapshot(
+                100001L, "NIFTY26000CE",
+                List.of(new DepthLevel(new BigDecimal("118.00"), 5000, 3)),
+                List.of(new DepthLevel(new BigDecimal("118.50"), 5000, 3)),
+                new BigDecimal("118.00"),
+                clock.instant()
+        )));
+
+        SmartLimitChaserService chaserService = new SmartLimitChaserService(
+                new ChaserPriceCalculator(),
+                new BrokerRateLimiter(0),
+                realMtmEngine,
+                safeExitRepository,
+                settingsRepository,
+                auditService,
+                clock
+        );
+
+        EntryBucketOrchestrator orchestrator = new EntryBucketOrchestrator(
+                brokerRouter,
+                new WavePlanner(new ScopeFilter(Set.of("NIFTY")), new ChaserPriceCalculator()),
+                chaserService,
+                new BrokerRateLimiter(0),
+                realMtmEngine,
+                repository,
+                auditService,
+                new ObjectMapper(),
+                clock,
+                20L,
+                20L
+        );
+
+        CreateBucketRequest req = new CreateBucketRequest(
+                true,
+                BucketBarrierMode.BUCKET_BARRIER,
+                List.of(
+                        new BucketLegRequest("NIFTY27000CE", ProductType.NRML, OrderSide.BUY, 30, new BigDecimal("42.00"), false),
+                        new BucketLegRequest("NIFTY26000CE", ProductType.NRML, OrderSide.SELL, 30, new BigDecimal("125.00"), false)
+                )
+        );
+
+        EntryBucketSnapshot initial = orchestrator.submitBucket(req);
+
+        awaitCondition(() -> orchestrator.findBucket(initial.bucketId())
+                .map(b -> b.legInAlert()
+                        && b.waves().get(0).status() == WaveStatus.SELL_SUBMITTED
+                        && b.waves().get(1).status() == WaveStatus.PENDING)
+                .orElse(false));
+
+        WaveLegSlice restingSell = orchestrator.findBucket(initial.bucketId()).orElseThrow()
+                .waves().get(0).legs().get(1);
+
+        int placesBeforeChase = broker.requests.size();
+        // Simulate one transient empty fetchOrder response right when chase triggers
+        broker.dropNextFetchFor(restingSell.orderId());
+
+        boolean triggered = orchestrator.chaseLeg(initial.bucketId(), restingSell.waveLegId());
+        assertThat(triggered).isTrue();
+
+        awaitCondition(() -> orchestrator.findBucket(initial.bucketId())
+                .map(b -> b.status() == BucketStatus.COMPLETED)
+                .orElse(false));
+
+        // Wave 2 adds 2 placeOrder calls (BUY + SELL); Wave 1 Sell must NOT have placed a duplicate order
+        assertThat(broker.requests.size() - placesBeforeChase).isEqualTo(2);
+        assertThat(broker.cancelledOrderIds).isEmpty();
+        assertThat(broker.modifiedOrderIds).contains(restingSell.orderId());
     }
 
     private static void awaitCondition(java.util.function.BooleanSupplier cond) throws InterruptedException {
@@ -152,9 +229,16 @@ class LegInChaseTest {
         private final AtomicInteger seq = new AtomicInteger(1);
         private final Map<String, BrokerOrder> orders = new ConcurrentHashMap<>();
         final List<OrderRequest> requests = new CopyOnWriteArrayList<>();
+        final List<String> modifiedOrderIds = new CopyOnWriteArrayList<>();
+        final List<String> cancelledOrderIds = new CopyOnWriteArrayList<>();
+        private final Set<String> transientMissOrderIds = ConcurrentHashMap.newKeySet();
 
         LegInBroker(Clock clock) {
             this.clock = clock;
+        }
+
+        void dropNextFetchFor(String orderId) {
+            transientMissOrderIds.add(orderId);
         }
 
         @Override public ExecutionMode getMode() { return ExecutionMode.PAPER; }
@@ -168,6 +252,9 @@ class LegInChaseTest {
 
         @Override
         public Optional<BrokerOrder> fetchOrder(String orderId) {
+            if (transientMissOrderIds.remove(orderId)) {
+                return Optional.empty();
+            }
             return Optional.ofNullable(orders.get(orderId));
         }
 
@@ -190,10 +277,25 @@ class LegInChaseTest {
             return id;
         }
 
-        @Override public void modifyOrder(String orderId, BigDecimal newPrice, int newQuantity) {}
+        @Override
+        public void modifyOrder(String orderId, BigDecimal newPrice, int newQuantity) {
+            modifiedOrderIds.add(orderId);
+            orders.computeIfPresent(orderId, (k, ord) -> {
+                boolean fill = ord.side() == OrderSide.SELL && newPrice.compareTo(new BigDecimal("118.00")) <= 0;
+                return new BrokerOrder(
+                        ord.orderId(), ord.tradingSymbol(), ord.exchange(), ord.product(),
+                        ord.side(), ord.orderType(), newPrice, newQuantity,
+                        fill ? newQuantity : ord.filledQty(),
+                        fill ? OrderStatus.COMPLETE : OrderStatus.OPEN,
+                        fill ? "Filled on modify" : "Modified",
+                        ord.placedAt()
+                );
+            });
+        }
 
         @Override
         public void cancelOrder(String orderId) {
+            cancelledOrderIds.add(orderId);
             orders.computeIfPresent(orderId, (k, ord) -> new BrokerOrder(
                     ord.orderId(), ord.tradingSymbol(), ord.exchange(), ord.product(),
                     ord.side(), ord.orderType(), ord.price(), ord.quantity(),

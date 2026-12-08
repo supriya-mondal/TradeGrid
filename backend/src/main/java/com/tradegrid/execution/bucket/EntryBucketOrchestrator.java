@@ -680,15 +680,38 @@ public class EntryBucketOrchestrator {
                 }
 
                 if (runtime.isChaseRequested(initialSlice)) {
-                    int totalFilled = cancelAndReconcile(broker, orderId, priorFilled);
-                    int rem = initialSlice.quantity() - totalFilled;
-                    if (rem <= 0) {
-                        updateSlice(runtime, waveIdx, initialSlice.withUpdated(
-                                initialSlice.quantity(), orderId, null, WaveLegStatus.FILLED, attempt - 1, "Filled before chase"
+                    Optional<BrokerOrder> curOpt = broker.fetchOrder(orderId);
+                    if (curOpt.isPresent()) {
+                        BrokerOrder cur = curOpt.get();
+                        int curFilled = priorFilled + cur.filledQty();
+                        if (cur.status() == OrderStatus.COMPLETE || curFilled >= initialSlice.quantity()) {
+                            updateSlice(runtime, waveIdx, initialSlice.withUpdated(
+                                    initialSlice.quantity(), orderId, null, WaveLegStatus.FILLED, attempt - 1, "Filled before chase"
+                            ));
+                            return true;
+                        }
+                        if (cur.status() == OrderStatus.OPEN) {
+                            return runChaserForExistingOrder(
+                                    runtime, waveIdx, initialSlice, inst, orderId,
+                                    cur.price(), cur.filledQty(), priorFilled, broker
+                            );
+                        }
+                        if (cur.status() == OrderStatus.CANCELLED) {
+                            updateSlice(runtime, waveIdx, initialSlice.withUpdated(
+                                    curFilled, orderId, null, WaveLegStatus.CANCELLED, attempt - 1, "Order cancelled before chase"
+                            ));
+                            return false;
+                        }
+                        haltNeedsAttention(runtime, waveIdx, initialSlice.withUpdated(
+                                curFilled, orderId, null, WaveLegStatus.REJECTED, attempt,
+                                "Rejected before chase: " + cur.statusMessage()
                         ));
-                        return true;
+                        return false;
                     }
-                    return runChaserForSlice(runtime, waveIdx, initialSlice, inst, rem, totalFilled, broker);
+                    return runChaserForExistingOrder(
+                            runtime, waveIdx, initialSlice, inst, orderId,
+                            initialSlice.limitPrice(), 0, priorFilled, broker
+                    );
                 }
 
                 Optional<BrokerOrder> orderOpt = broker.fetchOrder(orderId);
@@ -758,6 +781,34 @@ public class EntryBucketOrchestrator {
         return false;
     }
 
+    private boolean runChaserForExistingOrder(
+            BucketRuntime runtime,
+            int waveIdx,
+            WaveLegSlice slice,
+            Instrument inst,
+            String existingOrderId,
+            java.math.BigDecimal existingPrice,
+            int existingFilledQty,
+            int priorFilled,
+            BrokerAdapter broker
+    ) {
+        ChaserProfile profile = slice.side() == OrderSide.BUY ? ChaserProfile.ENTRY_BUY : ChaserProfile.ENTRY_SELL;
+        int orderQty = Math.max(1, slice.quantity() - priorFilled);
+        ChaserTask task = chaserService.createTaskForExistingOrder(
+                runtime.bucketId,
+                inst,
+                slice.product(),
+                profile,
+                ExitMode.GRACEFUL,
+                orderQty,
+                existingOrderId,
+                existingPrice,
+                existingFilledQty,
+                broker
+        );
+        return executeChaserTaskForSlice(runtime, waveIdx, slice, priorFilled, task);
+    }
+
     private boolean runChaserForSlice(
             BucketRuntime runtime,
             int waveIdx,
@@ -777,10 +828,20 @@ public class EntryBucketOrchestrator {
                 qty,
                 broker
         );
+        return executeChaserTaskForSlice(runtime, waveIdx, slice, priorFilled, task);
+    }
+
+    private boolean executeChaserTaskForSlice(
+            BucketRuntime runtime,
+            int waveIdx,
+            WaveLegSlice slice,
+            int priorFilled,
+            ChaserTask task
+    ) {
         ChaserTaskSnapshot initialSnap = task.snapshot();
         updateSlice(runtime, waveIdx, slice.withUpdated(
                 priorFilled, initialSnap.currentOrderId(), initialSnap.chaserId(), WaveLegStatus.CHASING,
-                slice.retryCount(), "Chasing " + qty + " qty"
+                slice.retryCount(), "Chasing " + slice.quantity() + " qty"
         ));
 
         ChaserTaskSnapshot result = chaserService.runToCompletion(task, () -> {

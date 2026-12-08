@@ -319,6 +319,9 @@ public class OrderController {
         if (existing.status() != OrderStatus.OPEN) {
             throw new IllegalStateException("Order " + orderId + " is not OPEN (status=" + existing.status() + ")");
         }
+        if (chaserService.findActiveTaskByOrderId(orderId).isPresent()) {
+            return Map.of("orderId", orderId, "mode", "ALREADY_CHASING", "triggered", false);
+        }
 
         BucketSliceRef bucketRef = indexBucketOrders().get(orderId);
         if (bucketRef != null) {
@@ -399,11 +402,13 @@ public class OrderController {
         streamWebSocketHandler.markOrdersDirty();
 
         BrokerOrder updated = broker.fetchOrder(orderId).orElse(existing);
-        int updatedLots = Math.max(1, updated.quantity() / Math.max(1, lotSize));
+        int updatedLots = Math.max(1, newQty / Math.max(1, lotSize));
+        BigDecimal effectivePrice = updated.status() == OrderStatus.OPEN ? roundedPrice : updated.price();
+        int effectiveQty = updated.status() == OrderStatus.OPEN ? newQty : updated.quantity();
         return Map.of(
                 "orderId", updated.orderId(),
-                "price", updated.price(),
-                "quantity", updated.quantity(),
+                "price", effectivePrice,
+                "quantity", effectiveQty,
                 "lots", updatedLots,
                 "status", updated.status().name(),
                 "statusMessage", updated.statusMessage() != null ? updated.statusMessage() : ""
@@ -462,49 +467,24 @@ public class OrderController {
     }
 
     private void runDirectChase(String orderId, BrokerOrder existing, Instrument inst, BrokerAdapter broker) {
-        try {
-            rateLimiter.acquire();
-            broker.cancelOrder(orderId);
-        } catch (RuntimeException ignored) {
-        }
-        long deadline = System.currentTimeMillis() + 2000L;
-        BrokerOrder latest = existing;
-        while (System.currentTimeMillis() < deadline) {
-            latest = broker.fetchOrder(orderId).orElse(latest);
-            if (latest.status() != OrderStatus.OPEN) {
-                break;
-            }
-            try {
-                Thread.sleep(50L);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-        }
-        int remaining = Math.max(0, existing.quantity() - latest.filledQty());
-        if (remaining <= 0) {
-            realMtmEngine.refreshPositions();
-            return;
-        }
         ChaserProfile profile = existing.side() == OrderSide.BUY
                 ? ChaserProfile.ENTRY_BUY
                 : ChaserProfile.ENTRY_SELL;
-        int maxOrderQty = TradeGridConstants.maxOrderQty(inst.lotSize(), inst.freezeQty());
-        while (remaining > 0) {
-            int sliceQty = Math.min(remaining, maxOrderQty);
-            ChaserTask task = chaserService.createTask(
-                    "ORD-" + orderId,
-                    inst,
-                    existing.product(),
-                    profile,
-                    ExitMode.GRACEFUL,
-                    sliceQty,
-                    broker
-            );
-            chaserService.runToCompletion(task, null);
-            remaining -= sliceQty;
-        }
-        realMtmEngine.refreshPositions();
+        ChaserTask task = chaserService.createTaskForExistingOrder(
+                "ORD-" + orderId,
+                inst,
+                existing.product(),
+                profile,
+                ExitMode.GRACEFUL,
+                existing.quantity(),
+                orderId,
+                existing.price(),
+                existing.filledQty(),
+                broker
+        );
+        chaserService.runToCompletion(task, null);
+        refreshPositionsFast();
+        streamWebSocketHandler.markOrdersDirty();
     }
 
     private OpenOrderDepthView toView(BrokerOrder order, BrokerAdapter broker, BucketSliceRef bucketRef) {

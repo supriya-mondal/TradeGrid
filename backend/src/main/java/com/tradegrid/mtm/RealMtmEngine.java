@@ -51,7 +51,7 @@ public class RealMtmEngine {
 
     private final Map<Long, OrderBookSnapshot> latestDepth = new ConcurrentHashMap<>();
     private final Set<Long> dirtyDepthTokens = ConcurrentHashMap.newKeySet();
-    private final List<BrokerPosition> cachedPositions = new CopyOnWriteArrayList<>();
+    private volatile List<BrokerPosition> cachedPositions = List.of();
     private final AtomicReference<SessionStatus> sessionStatus = new AtomicReference<>(SessionStatus.ACTIVE);
     private final AtomicBoolean dirty = new AtomicBoolean(true);
     private volatile boolean lastFeedHealthy = true;
@@ -149,17 +149,20 @@ public class RealMtmEngine {
         List<BrokerPosition> fetched = brokerRouter.activeAdapter().fetchOpenPositions().stream()
                 .filter(scopeFilter::isManagedPosition)
                 .toList();
-        cachedPositions.clear();
-        cachedPositions.addAll(fetched);
+        List<BrokerPosition> previous = this.cachedPositions;
+        List<BrokerPosition> next = List.copyOf(fetched);
+        this.cachedPositions = next;
 
-        Set<Long> tokens = fetched.stream()
+        Set<Long> tokens = next.stream()
                 .filter(p -> p.netQty() != 0)
                 .map(BrokerPosition::instrumentToken)
                 .collect(Collectors.toSet());
         if (!tokens.isEmpty()) {
             brokerRouter.activeAdapter().subscribeDepth(tokens);
         }
-        dirty.set(true);
+        if (!next.equals(previous) || previous.isEmpty()) {
+            dirty.set(true);
+        }
     }
 
     public void setSessionStatus(SessionStatus status) {

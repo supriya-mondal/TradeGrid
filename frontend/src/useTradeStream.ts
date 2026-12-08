@@ -41,18 +41,12 @@ function indexQuotesEqual(a: IndexQuote[], b: IndexQuote[]): boolean {
   return true;
 }
 
-function closedLiveMtmEqual(a: MtmSnapshot | null, b: MtmSnapshot): boolean {
+function mtmDataEqual(a: MtmSnapshot | null, b: MtmSnapshot): boolean {
   if (!a) return false;
-  if (
-    a.feedSource !== 'LIVE_FEED' ||
-    a.marketOpen ||
-    b.feedSource !== 'LIVE_FEED' ||
-    b.marketOpen
-  ) {
-    return false;
-  }
   return (
     a.mode === b.mode &&
+    a.feedSource === b.feedSource &&
+    a.marketOpen === b.marketOpen &&
     a.brokerConnected === b.brokerConnected &&
     a.kiteConnected === b.kiteConnected &&
     a.sessionStatus === b.sessionStatus &&
@@ -131,7 +125,7 @@ export function useTradeStream() {
           const msg: StreamEnvelope = JSON.parse(event.data);
           if (msg.type === 'MTM_SNAPSHOT') {
             const incoming = msg.payload as MtmSnapshot;
-            setMtm((prev) => (closedLiveMtmEqual(prev, incoming) ? prev : incoming));
+            setMtm((prev) => (mtmDataEqual(prev, incoming) ? prev : incoming));
           } else if (msg.type === 'AUDIT_EVENT') {
             const incoming = msg.payload as AuditEvent;
             setAuditEvents((prev) => {

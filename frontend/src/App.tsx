@@ -397,44 +397,46 @@ export default function App() {
     });
   };
 
-  const handleToggleExclude = async (
-    symbol: string,
-    excluded: boolean,
-    allowNakedOverride?: boolean,
-  ) => {
-    await fetch(`/api/v1/positions/${encodeURIComponent(symbol)}/exclude`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        excluded,
-        allowNakedOverride: allowNakedOverride ?? null,
-      }),
-    });
-    refresh();
-  };
+  const handleToggleExclude = useCallback(
+    async (symbol: string, excluded: boolean, allowNakedOverride?: boolean) => {
+      await fetch(`/api/v1/positions/${encodeURIComponent(symbol)}/exclude`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          excluded,
+          allowNakedOverride: allowNakedOverride ?? null,
+        }),
+      });
+      refresh();
+    },
+    [refresh],
+  );
 
-  const handleAutoLockHedge = async (symbol: string) => {
-    await fetch(`/api/v1/positions/${encodeURIComponent(symbol)}/auto-lock-hedge`, {
-      method: 'POST',
-    });
-    refresh();
-  };
+  const handleAutoLockHedge = useCallback(
+    async (symbol: string) => {
+      await fetch(`/api/v1/positions/${encodeURIComponent(symbol)}/auto-lock-hedge`, {
+        method: 'POST',
+      });
+      refresh();
+    },
+    [refresh],
+  );
 
   const handleClearAuditLogs = async () => {
     await fetch('/api/v1/dashboard/audit-events', { method: 'DELETE' });
     refresh();
   };
 
-  const handleClearPaperHistory = async () => {
+  const handleClearPaperHistory = useCallback(async () => {
     await fetch('/api/v1/paper/history', { method: 'DELETE' });
     refresh();
     void fetchOpenOrders();
-  };
+  }, [fetchOpenOrders, refresh]);
 
-  const handleSyncPositions = async () => {
+  const handleSyncPositions = useCallback(async () => {
     await fetch('/api/v1/dashboard/refresh', { method: 'POST' });
     await Promise.all([refresh(), fetchOpenOrders()]);
-  };
+  }, [fetchOpenOrders, refresh]);
 
   const handlePositionExitPlaced = useCallback(() => {
     setExitTargetPosition(null);

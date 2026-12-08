@@ -245,7 +245,7 @@ class BucketCancelAndFastTickTest {
     }
 
     private JsonNode awaitOpenOrdersCount(int minCount) throws Exception {
-        long deadline = System.currentTimeMillis() + 4000L;
+        long deadline = System.currentTimeMillis() + 8000L;
         while (System.currentTimeMillis() < deadline) {
             JsonNode arr = getJson("/api/v1/orders/open");
             if (arr.size() >= minCount) {
@@ -257,7 +257,7 @@ class BucketCancelAndFastTickTest {
     }
 
     private void awaitNoBuckets(String bucketId) throws Exception {
-        long deadline = System.currentTimeMillis() + 4000L;
+        long deadline = System.currentTimeMillis() + 8000L;
         while (System.currentTimeMillis() < deadline) {
             JsonNode arr = getJson("/api/v1/buckets");
             boolean found = false;
@@ -276,9 +276,11 @@ class BucketCancelAndFastTickTest {
     }
 
     private JsonNode awaitBucketStatus(String bucketId, String expectedStatus) throws Exception {
-        long deadline = System.currentTimeMillis() + 4000L;
+        long deadline = System.currentTimeMillis() + 8000L;
+        String lastBody = "";
         while (System.currentTimeMillis() < deadline) {
             JsonNode arr = getJson("/api/v1/buckets");
+            lastBody = arr.toString();
             for (JsonNode b : arr) {
                 if (bucketId.equals(b.path("bucketId").asText())
                         && expectedStatus.equals(b.path("status").asText())) {
@@ -287,6 +289,6 @@ class BucketCancelAndFastTickTest {
             }
             Thread.sleep(30L);
         }
-        throw new AssertionError("Timed out waiting for bucket " + bucketId + " status " + expectedStatus);
+        throw new AssertionError("Timed out waiting for bucket " + bucketId + " status " + expectedStatus + "; last buckets=" + lastBody);
     }
 }

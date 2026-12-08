@@ -53,6 +53,7 @@ public class ChaserTask {
     private volatile Instant startedAt;
     private volatile Instant lastRepriceAt;
     private volatile boolean aggressiveOverrideRequested = false;
+    private volatile boolean needsInitialChaseAlign = false;
     private volatile String message = "Initializing";
 
     public ChaserTask(
@@ -121,6 +122,21 @@ public class ChaserTask {
         log(AuditSeverity.INFO, "CHASER", instrument.tradingSymbol() + " " + profile + " cancelled: " + msg);
     }
 
+    public synchronized void adoptExistingOrder(String orderId, BigDecimal limitPrice, int filledQty) {
+        if (orderId == null || orderId.isBlank()) {
+            return;
+        }
+        this.currentOrderId = orderId;
+        this.currentLimitPrice = limitPrice;
+        this.currentOrderFilledQty = Math.max(0, filledQty);
+        this.startedAt = clock.instant();
+        this.lastRepriceAt = this.startedAt;
+        this.status = ChaserStatus.CHASING;
+        this.needsInitialChaseAlign = true;
+        this.message = "Chasing existing order " + orderId + (limitPrice != null ? " @ ₹" + limitPrice : "");
+        persistOrder(OrderStatus.OPEN.name());
+    }
+
     public synchronized void notifyManualModify(BigDecimal newPrice) {
         if (isTerminal() || newPrice == null || newPrice.compareTo(BigDecimal.ZERO) <= 0) {
             return;
@@ -184,6 +200,20 @@ public class ChaserTask {
         // Cancel-and-Replace Guard at maxModsBeforeReplace (default 20)
         if (modificationCount >= config.maxModsBeforeReplace()) {
             performCancelAndReplace(depth, now);
+            return;
+        }
+
+        if (needsInitialChaseAlign) {
+            this.needsInitialChaseAlign = false;
+            BigDecimal initialTarget = profile.isBuySide()
+                    ? priceCalculator.computeShortInitialPrice(depth, config, instrument.upperCircuit())
+                    : priceCalculator.computeLongInitialPrice(depth, config);
+            if (initialTarget != null && (currentLimitPrice == null || initialTarget.compareTo(currentLimitPrice) != 0)) {
+                modifyWorkingOrder(initialTarget, totalFilled, now);
+                if (status != ChaserStatus.FAILED_STUCK) {
+                    this.message = "Modified existing order to ₹" + initialTarget;
+                }
+            }
             return;
         }
 

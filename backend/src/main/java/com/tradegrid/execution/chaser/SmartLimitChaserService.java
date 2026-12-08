@@ -93,6 +93,23 @@ public class SmartLimitChaserService {
         return task;
     }
 
+    public ChaserTask createTaskForExistingOrder(
+            String runId,
+            Instrument instrument,
+            ProductType product,
+            ChaserProfile profile,
+            ExitMode exitMode,
+            int targetQty,
+            String existingOrderId,
+            BigDecimal existingLimitPrice,
+            int existingFilledQty,
+            BrokerAdapter broker
+    ) {
+        ChaserTask task = createTask(runId, instrument, product, profile, exitMode, targetQty, broker);
+        task.adoptExistingOrder(existingOrderId, existingLimitPrice, existingFilledQty);
+        return task;
+    }
+
     public ChaserTaskSnapshot runToCompletion(ChaserTask task, Runnable onTickUpdate) {
         while (!task.isTerminal()) {
             task.step();

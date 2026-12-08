@@ -12,9 +12,12 @@ export const KpiStrip = memo(function KpiStrip({ mtm, riskStatus }: KpiStripProp
   const realized = mtm?.totalRealizedPnl ?? 0;
   const separated = Boolean(riskStatus && !riskStatus.policy.includeExcludedInMtm);
   const displayMtm = separated && riskStatus ? riskStatus.eligibleRealMtm : realMtm;
+  const rawNetPnl = realMtm + realized;
+  const totalNetPnl = Math.abs(rawNetPnl) < 0.005 ? 0 : Math.round(rawNetPnl * 100) / 100;
 
   const mtmClass = displayMtm > 0 ? 'pos' : displayMtm < 0 ? 'neg' : '';
   const realizedClass = realized > 0 ? 'pos' : realized < 0 ? 'neg' : '';
+  const netPnlClass = totalNetPnl > 0 ? 'pos' : totalNetPnl < 0 ? 'neg' : '';
 
   return (
     <section className="kite-summary-strip" aria-label="MTM Summary">
@@ -35,6 +38,14 @@ export const KpiStrip = memo(function KpiStrip({ mtm, riskStatus }: KpiStripProp
           <span className="summary-label">Realized Today</span>
           <span className={`summary-value-md num ${realizedClass}`}>{formatSignedInr(realized)}</span>
           <span className="summary-sub">Closed trades</span>
+        </div>
+
+        <div className="summary-item summary-item-divider">
+          <span className="summary-label">Total P&amp;L (Live)</span>
+          <span className={`summary-value-lg num ${netPnlClass}`}>{formatSignedInr(totalNetPnl)}</span>
+          <span className="summary-sub">
+            {separated ? 'All open MTM + Realized' : 'Open MTM + Realized'}
+          </span>
         </div>
       </div>
 
