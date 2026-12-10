@@ -15,7 +15,9 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ThreadLocalRandom;
@@ -28,6 +30,7 @@ public class MarketIndexService {
     private final BrokerRouter brokerRouter;
     private final Clock clock;
     private final Map<String, BigDecimal> paperPrices = new ConcurrentHashMap<>();
+    private final Map<String, BigDecimal> pinnedPaperPrices = new ConcurrentHashMap<>();
     private final List<Consumer<List<IndexQuote>>> listeners = new CopyOnWriteArrayList<>();
     private volatile List<IndexQuote> latestQuotes = List.of();
     private volatile boolean closedHoursLiveFetched = false;
@@ -53,6 +56,93 @@ public class MarketIndexService {
 
     public List<IndexQuote> getQuotes() {
         return latestQuotes;
+    }
+
+    public static String resolveSpotSymbol(String underlyingOrSymbol) {
+        if (underlyingOrSymbol == null || underlyingOrSymbol.isBlank()) {
+            return null;
+        }
+        return switch (underlyingOrSymbol.trim().toUpperCase(Locale.ROOT)) {
+            case "NIFTY", "NIFTY 50", "NSE:NIFTY 50" -> "NSE:NIFTY 50";
+            case "SENSEX", "BSE:SENSEX" -> "BSE:SENSEX";
+            case "BANKNIFTY", "NIFTY BANK", "NSE:NIFTY BANK" -> "NSE:NIFTY BANK";
+            case "INDIA VIX", "VIX", "NSE:INDIA VIX" -> "NSE:INDIA VIX";
+            default -> null;
+        };
+    }
+
+    public static String normalizeUnderlyingName(String underlyingOrSymbol) {
+        String spot = resolveSpotSymbol(underlyingOrSymbol);
+        if (spot == null) {
+            return null;
+        }
+        return switch (spot) {
+            case "NSE:NIFTY 50" -> "NIFTY";
+            case "BSE:SENSEX" -> "SENSEX";
+            case "NSE:NIFTY BANK" -> "BANKNIFTY";
+            case "NSE:INDIA VIX" -> "INDIA VIX";
+            default -> null;
+        };
+    }
+
+    public Optional<IndexQuote> getQuoteForUnderlying(String underlying) {
+        String spotSymbol = resolveSpotSymbol(underlying);
+        if (spotSymbol == null) {
+            return Optional.empty();
+        }
+        return latestQuotes.stream()
+                .filter(q -> spotSymbol.equals(q.symbol()))
+                .findFirst();
+    }
+
+    public IndexQuote setPaperIndexPrice(String underlying, BigDecimal price, boolean pin) {
+        String spotSymbol = resolveSpotSymbol(underlying);
+        if (spotSymbol == null) {
+            throw new IllegalArgumentException("Unsupported underlying: " + underlying);
+        }
+        if (price == null || price.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new IllegalArgumentException("Index price must be > 0");
+        }
+        BigDecimal scaled = price.setScale(2, RoundingMode.HALF_UP);
+        paperPrices.put(spotSymbol, scaled);
+        if (pin) {
+            pinnedPaperPrices.put(spotSymbol, scaled);
+        } else {
+            pinnedPaperPrices.remove(spotSymbol);
+        }
+        Instant now = clock.instant();
+        List<IndexQuote> updated = new ArrayList<>(TradeGridConstants.INDEX_TICKERS.size());
+        IndexQuote targetQuote = null;
+        for (TradeGridConstants.IndexTickerSpec spec : TradeGridConstants.INDEX_TICKERS) {
+            if (spotSymbol.equals(spec.spotSymbol())) {
+                BigDecimal change = scaled.subtract(spec.basePrice()).setScale(2, RoundingMode.HALF_UP);
+                BigDecimal changePct = spec.basePrice().compareTo(BigDecimal.ZERO) > 0
+                        ? change.multiply(BigDecimal.valueOf(100)).divide(spec.basePrice(), 2, RoundingMode.HALF_UP)
+                        : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+                targetQuote = new IndexQuote(spec.spotSymbol(), spec.label(), scaled, change, changePct, now);
+                updated.add(targetQuote);
+            } else {
+                Optional<IndexQuote> existing = latestQuotes.stream()
+                        .filter(q -> spec.spotSymbol().equals(q.symbol()))
+                        .findFirst();
+                if (existing.isPresent()) {
+                    updated.add(existing.get());
+                } else {
+                    BigDecimal cur = paperPrices.getOrDefault(spec.spotSymbol(), spec.basePrice()).setScale(2, RoundingMode.HALF_UP);
+                    BigDecimal chg = cur.subtract(spec.basePrice()).setScale(2, RoundingMode.HALF_UP);
+                    BigDecimal chgPct = spec.basePrice().compareTo(BigDecimal.ZERO) > 0
+                            ? chg.multiply(BigDecimal.valueOf(100)).divide(spec.basePrice(), 2, RoundingMode.HALF_UP)
+                            : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+                    updated.add(new IndexQuote(spec.spotSymbol(), spec.label(), cur, chg, chgPct, now));
+                }
+            }
+        }
+        List<IndexQuote> snapshot = List.copyOf(updated);
+        this.latestQuotes = snapshot;
+        for (Consumer<List<IndexQuote>> listener : listeners) {
+            listener.accept(snapshot);
+        }
+        return targetQuote;
     }
 
     public void refreshOnce() {
@@ -124,6 +214,8 @@ public class MarketIndexService {
             BigDecimal nextPrice;
             if (liveFeed) {
                 nextPrice = current.setScale(2, RoundingMode.HALF_UP);
+            } else if (pinnedPaperPrices.containsKey(spec.spotSymbol())) {
+                nextPrice = pinnedPaperPrices.get(spec.spotSymbol()).setScale(2, RoundingMode.HALF_UP);
             } else {
                 double pctMove = (ThreadLocalRandom.current().nextDouble() - 0.5) * 0.0008;
                 BigDecimal delta = current.multiply(BigDecimal.valueOf(pctMove));

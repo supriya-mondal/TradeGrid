@@ -124,7 +124,7 @@ public class InstrumentController {
         LocalDate today = LocalDate.now(clock.withZone(IST));
 
         List<LocalDate> availableExpiries = availableExpiriesFor(u, today);
-        LocalDate targetExpiry = expiry != null
+        LocalDate targetExpiry = (expiry != null && (availableExpiries.isEmpty() || availableExpiries.contains(expiry)))
                 ? expiry
                 : (!availableExpiries.isEmpty() ? availableExpiries.get(0) : null);
 
@@ -136,8 +136,7 @@ public class InstrumentController {
         BigDecimal minStrike = atmStrike.subtract(halfRange);
         BigDecimal maxStrike = atmStrike.add(halfRange);
 
-        List<Instrument> filtered = catalog.all().stream()
-                .filter(inst -> u.equalsIgnoreCase(inst.underlying()))
+        List<Instrument> filtered = instrumentsForUnderlying(u).stream()
                 .filter(inst -> targetExpiry == null || targetExpiry.equals(inst.expiry()))
                 .filter(inst -> inst.strike() != null
                         && inst.strike().compareTo(minStrike) >= 0
@@ -212,9 +211,18 @@ public class InstrumentController {
         return null;
     }
 
+    private List<Instrument> instrumentsForUnderlying(String underlying) {
+        TradeGridConstants.IndexDerivativeSpec spec = TradeGridConstants.specFor(underlying);
+        return catalog.instrumentsForUnderlying(
+                underlying,
+                spec != null ? spec.exchange() : null,
+                kiteBrokerAdapter.isConnected()
+        );
+    }
+
     private List<LocalDate> availableExpiriesFor(String underlying, LocalDate today) {
-        List<LocalDate> allExpiries = catalog.all().stream()
-                .filter(inst -> underlying.equalsIgnoreCase(inst.underlying()) && inst.expiry() != null)
+        List<LocalDate> allExpiries = instrumentsForUnderlying(underlying).stream()
+                .filter(inst -> inst.expiry() != null)
                 .map(Instrument::expiry)
                 .distinct()
                 .sorted()
@@ -230,8 +238,7 @@ public class InstrumentController {
         if (spot != null && spot.compareTo(BigDecimal.ZERO) > 0) {
             return roundToStep(spot, step);
         }
-        List<BigDecimal> strikes = catalog.all().stream()
-                .filter(inst -> underlying.equalsIgnoreCase(inst.underlying()))
+        List<BigDecimal> strikes = instrumentsForUnderlying(underlying).stream()
                 .filter(inst -> expiry == null || expiry.equals(inst.expiry()))
                 .map(Instrument::strike)
                 .filter(s -> s != null && s.compareTo(BigDecimal.ZERO) > 0)

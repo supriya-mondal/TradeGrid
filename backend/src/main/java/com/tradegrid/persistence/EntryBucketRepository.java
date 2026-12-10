@@ -37,13 +37,27 @@ public class EntryBucketRepository {
             Instant createdAt,
             Instant updatedAt
     ) {
+        upsertBucket(bucketId, sequential, barrierMode, status, summary, createdAt, updatedAt, null);
+    }
+
+    public synchronized void upsertBucket(
+            String bucketId,
+            boolean sequential,
+            String barrierMode,
+            String status,
+            String summary,
+            Instant createdAt,
+            Instant updatedAt,
+            String triggerJson
+    ) {
         jdbcTemplate.update(
                 """
-                INSERT INTO entry_buckets (bucket_id, sequential, barrier_mode, status, summary, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO entry_buckets (bucket_id, sequential, barrier_mode, status, summary, trigger_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(bucket_id) DO UPDATE SET
                     status = excluded.status,
                     summary = excluded.summary,
+                    trigger_json = COALESCE(excluded.trigger_json, entry_buckets.trigger_json),
                     updated_at = excluded.updated_at
                 """,
                 bucketId,
@@ -51,6 +65,7 @@ public class EntryBucketRepository {
                 barrierMode,
                 status,
                 summary,
+                triggerJson,
                 createdAt.toString(),
                 updatedAt.toString()
         );
@@ -167,7 +182,7 @@ public class EntryBucketRepository {
 
     public synchronized int markRunningBucketsRecoveryPaused() {
         return jdbcTemplate.update(
-                "UPDATE entry_buckets SET status = 'RECOVERY_PAUSED', updated_at = ? WHERE status = 'RUNNING'",
+                "UPDATE entry_buckets SET status = 'RECOVERY_PAUSED', updated_at = ? WHERE status IN ('RUNNING', 'WAITING_TRIGGER')",
                 Instant.now().toString()
         );
     }

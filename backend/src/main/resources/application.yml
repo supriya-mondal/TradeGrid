@@ -35,6 +35,8 @@ tradegrid:
     index-ticker-refresh-ms: ${INDEX_TICKER_REFRESH_MS:400}
   risk:
     eval-interval-ms: ${RISK_EVAL_INTERVAL_MS:100}
+  bucket:
+    trigger-eval-interval-ms: ${BUCKET_TRIGGER_EVAL_INTERVAL_MS:200}
   paper:
     synthetic-tick-interval-ms: ${PAPER_SYNTHETIC_TICK_INTERVAL_MS:500}
     tick-poll-ms: ${PAPER_TICK_POLL_MS:50}

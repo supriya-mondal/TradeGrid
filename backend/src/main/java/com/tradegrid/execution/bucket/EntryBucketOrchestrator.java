@@ -3,9 +3,11 @@ package com.tradegrid.execution.bucket;
 import com.tradegrid.audit.AuditService;
 import com.tradegrid.broker.BrokerAdapter;
 import com.tradegrid.broker.BrokerRouter;
+import com.tradegrid.config.MarketHours;
 import com.tradegrid.config.TradeGridConstants;
 import com.tradegrid.domain.AuditSeverity;
 import com.tradegrid.domain.BrokerOrder;
+import com.tradegrid.domain.FeedSource;
 import com.tradegrid.domain.Instrument;
 import com.tradegrid.domain.OptionType;
 import com.tradegrid.domain.OrderRequest;
@@ -19,15 +21,21 @@ import com.tradegrid.execution.ChaserTaskSnapshot;
 import com.tradegrid.execution.ExitMode;
 import com.tradegrid.execution.chaser.ChaserTask;
 import com.tradegrid.execution.chaser.SmartLimitChaserService;
+import com.tradegrid.mtm.IndexQuote;
+import com.tradegrid.mtm.MarketIndexService;
 import com.tradegrid.mtm.RealMtmEngine;
 import com.tradegrid.persistence.EntryBucketRepository;
 import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.DependsOn;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -58,12 +66,22 @@ public class EntryBucketOrchestrator {
         final Instant createdAt;
         final List<ExecutionWaveSnapshot> waves;
         final Set<String> chaseRequestedIds = ConcurrentHashMap.newKeySet();
+        final BucketPriceTrigger priceTrigger;
+        final String triggerJson;
         volatile BucketStatus status;
         volatile String summary;
         volatile boolean legInAlert;
         volatile boolean cancelRequested;
         volatile boolean cleared;
         volatile Instant updatedAt;
+        volatile BigDecimal lastObservedPrice;
+        volatile boolean conditionMet;
+        volatile Instant conditionMetSince;
+        volatile long sustainedMs;
+        volatile boolean triggered;
+        volatile Instant triggeredAt;
+        volatile String triggerStatusNote;
+        volatile long lastPublishedSustainedSec = -1L;
 
         BucketRuntime(
                 String bucketId,
@@ -72,7 +90,9 @@ public class EntryBucketOrchestrator {
                 BucketStatus status,
                 List<ExecutionWaveSnapshot> waves,
                 String summary,
-                Instant createdAt
+                Instant createdAt,
+                BucketPriceTrigger priceTrigger,
+                String triggerJson
         ) {
             this.bucketId = bucketId;
             this.sequential = sequential;
@@ -82,9 +102,21 @@ public class EntryBucketOrchestrator {
             this.summary = summary;
             this.createdAt = createdAt;
             this.updatedAt = createdAt;
+            this.priceTrigger = priceTrigger;
+            this.triggerJson = triggerJson;
         }
 
         synchronized EntryBucketSnapshot toSnapshot() {
+            BucketTriggerState triggerState = priceTrigger == null ? null : new BucketTriggerState(
+                    priceTrigger,
+                    lastObservedPrice,
+                    conditionMet,
+                    conditionMetSince,
+                    sustainedMs,
+                    triggered,
+                    triggeredAt,
+                    triggerStatusNote
+            );
             return new EntryBucketSnapshot(
                     bucketId,
                     sequential,
@@ -94,7 +126,8 @@ public class EntryBucketOrchestrator {
                     summary,
                     legInAlert,
                     createdAt,
-                    updatedAt
+                    updatedAt,
+                    triggerState
             );
         }
 
@@ -112,6 +145,7 @@ public class EntryBucketOrchestrator {
     private final AuditService auditService;
     private final ObjectMapper objectMapper;
     private final Clock clock;
+    private final MarketIndexService marketIndexService;
     private final long sellRetryBackoffMs;
     private final long pollIntervalMs;
 
@@ -129,10 +163,11 @@ public class EntryBucketOrchestrator {
             EntryBucketRepository repository,
             AuditService auditService,
             ObjectMapper objectMapper,
-            Clock clock
+            Clock clock,
+            MarketIndexService marketIndexService
     ) {
         this(brokerRouter, wavePlanner, chaserService, rateLimiter, realMtmEngine,
-                repository, auditService, objectMapper, clock,
+                repository, auditService, objectMapper, clock, marketIndexService,
                 TradeGridConstants.BUCKET_SELL_RETRY_BACKOFF_MS,
                 TradeGridConstants.BUCKET_POLL_INTERVAL_MS);
     }
@@ -150,6 +185,25 @@ public class EntryBucketOrchestrator {
             long sellRetryBackoffMs,
             long pollIntervalMs
     ) {
+        this(brokerRouter, wavePlanner, chaserService, rateLimiter, realMtmEngine,
+                repository, auditService, objectMapper, clock, null,
+                sellRetryBackoffMs, pollIntervalMs);
+    }
+
+    public EntryBucketOrchestrator(
+            BrokerRouter brokerRouter,
+            WavePlanner wavePlanner,
+            SmartLimitChaserService chaserService,
+            BrokerRateLimiter rateLimiter,
+            RealMtmEngine realMtmEngine,
+            EntryBucketRepository repository,
+            AuditService auditService,
+            ObjectMapper objectMapper,
+            Clock clock,
+            MarketIndexService marketIndexService,
+            long sellRetryBackoffMs,
+            long pollIntervalMs
+    ) {
         this.brokerRouter = brokerRouter;
         this.wavePlanner = wavePlanner;
         this.chaserService = chaserService;
@@ -159,6 +213,7 @@ public class EntryBucketOrchestrator {
         this.auditService = auditService;
         this.objectMapper = objectMapper;
         this.clock = clock;
+        this.marketIndexService = marketIndexService;
         this.sellRetryBackoffMs = sellRetryBackoffMs;
         this.pollIntervalMs = pollIntervalMs;
     }
@@ -172,6 +227,9 @@ public class EntryBucketOrchestrator {
                     "BUCKET_RECOVERY",
                     "Marked " + paused + " in-flight Entry Bucket(s) as RECOVERY_PAUSED on startup"
             );
+        }
+        if (marketIndexService != null) {
+            marketIndexService.addListener(quotes -> evaluatePendingTriggers(true));
         }
     }
 
@@ -188,8 +246,8 @@ public class EntryBucketOrchestrator {
         if (rt == null) {
             return;
         }
-        if (rt.status == BucketStatus.RUNNING) {
-            throw new IllegalStateException("Cannot remove a RUNNING bucket; cancel it first.");
+        if (rt.status == BucketStatus.RUNNING || rt.status == BucketStatus.WAITING_TRIGGER) {
+            throw new IllegalStateException("Cannot remove an active bucket; cancel it first.");
         }
         buckets.remove(bucketId);
         broadcastSync();
@@ -198,7 +256,8 @@ public class EntryBucketOrchestrator {
     public int clearFinishedBuckets() {
         int removed = 0;
         for (Map.Entry<String, BucketRuntime> entry : buckets.entrySet()) {
-            if (entry.getValue().status != BucketStatus.RUNNING) {
+            BucketStatus st = entry.getValue().status;
+            if (st != BucketStatus.RUNNING && st != BucketStatus.WAITING_TRIGGER) {
                 if (buckets.remove(entry.getKey(), entry.getValue())) {
                     removed++;
                 }
@@ -231,7 +290,12 @@ public class EntryBucketOrchestrator {
 
     public BucketPreviewResponse preview(CreateBucketRequest request) {
         WavePlanner.PlannedBucket planned = wavePlanner.plan("PREVIEW", request, brokerRouter.activeAdapter());
-        return new BucketPreviewResponse(planned.waves().size(), planned.waves(), planned.summary());
+        String summary = planned.summary();
+        if (request.priceTrigger() != null) {
+            BucketPriceTrigger normalized = validateAndNormalizeTrigger(request.priceTrigger());
+            summary = summary + " · Trigger: " + normalized.describe();
+        }
+        return new BucketPreviewResponse(planned.waves().size(), planned.waves(), summary);
     }
 
     public EntryBucketSnapshot submitBucket(CreateBucketRequest request) {
@@ -243,19 +307,46 @@ public class EntryBucketOrchestrator {
         BucketBarrierMode barrierMode = request.barrierMode() != null
                 ? request.barrierMode()
                 : BucketBarrierMode.BUCKET_BARRIER;
+        BucketPriceTrigger trigger = request.priceTrigger() != null
+                ? validateAndNormalizeTrigger(request.priceTrigger())
+                : null;
+        String triggerJson = trigger != null ? objectMapper.writeValueAsString(trigger) : null;
+
         BrokerAdapter broker = brokerRouter.activeAdapter();
         WavePlanner.PlannedBucket planned = wavePlanner.plan(bucketId, request, broker);
 
+        if (trigger != null) {
+            Set<Long> chaserTokens = new LinkedHashSet<>();
+            for (WavePlanner.PlannedLeg leg : planned.legs()) {
+                if (leg.request().useChaser()) {
+                    chaserTokens.add(leg.instrument().token());
+                }
+            }
+            if (!chaserTokens.isEmpty()) {
+                broker.subscribeDepth(chaserTokens);
+            }
+        }
+
         Instant now = clock.instant();
+        BucketStatus initialStatus = trigger != null ? BucketStatus.WAITING_TRIGGER : BucketStatus.RUNNING;
+        String initialSummary = trigger != null
+                ? "Waiting for " + trigger.describe() + " (" + planned.summary() + ")"
+                : planned.summary();
+
         BucketRuntime runtime = new BucketRuntime(
                 bucketId,
                 request.sequential(),
                 barrierMode,
-                BucketStatus.RUNNING,
+                initialStatus,
                 planned.waves(),
-                planned.summary(),
-                now
+                initialSummary,
+                now,
+                trigger,
+                triggerJson
         );
+        if (trigger != null) {
+            runtime.triggerStatusNote = "Armed — watching " + trigger.underlying();
+        }
         buckets.put(bucketId, runtime);
 
         repository.upsertBucket(
@@ -265,7 +356,8 @@ public class EntryBucketOrchestrator {
                 runtime.status.name(),
                 runtime.summary,
                 now,
-                now
+                now,
+                triggerJson
         );
         for (WavePlanner.PlannedLeg leg : planned.legs()) {
             repository.saveLeg(
@@ -286,6 +378,17 @@ public class EntryBucketOrchestrator {
             persistWave(bucketId, wave);
         }
 
+        if (trigger != null) {
+            auditService.log(
+                    AuditSeverity.INFO,
+                    "BUCKET_TRIGGER",
+                    "Armed Entry Bucket " + bucketId + " on " + trigger.describe() + " (" + planned.summary() + ")"
+            );
+            publish(runtime);
+            evaluateRuntimeTrigger(runtime, now, async);
+            return runtime.toSnapshot();
+        }
+
         auditService.log(
                 AuditSeverity.INFO,
                 "BUCKET",
@@ -297,6 +400,231 @@ public class EntryBucketOrchestrator {
             Thread.ofVirtual().name("bucket-" + bucketId).start(() -> executeBucketSync(bucketId));
         }
         return initial;
+    }
+
+    @Scheduled(fixedDelayString = "${tradegrid.bucket.trigger-eval-interval-ms:200}")
+    public void scheduledEvaluateTriggers() {
+        evaluatePendingTriggers(true);
+    }
+
+    public void evaluatePendingTriggers() {
+        evaluatePendingTriggers(false);
+    }
+
+    public void evaluatePendingTriggers(boolean async) {
+        if (marketIndexService == null) {
+            return;
+        }
+        Instant now = clock.instant();
+        for (BucketRuntime runtime : List.copyOf(buckets.values())) {
+            if (runtime.status == BucketStatus.WAITING_TRIGGER) {
+                evaluateRuntimeTrigger(runtime, now, async);
+            }
+        }
+    }
+
+    public EntryBucketSnapshot triggerNow(String bucketId) {
+        BucketRuntime runtime = buckets.get(bucketId);
+        if (runtime == null) {
+            throw new IllegalArgumentException("Unknown bucket: " + bucketId);
+        }
+        Instant now = clock.instant();
+        synchronized (runtime) {
+            if (runtime.status != BucketStatus.WAITING_TRIGGER) {
+                return runtime.toSnapshot();
+            }
+            runtime.status = BucketStatus.RUNNING;
+            runtime.triggered = true;
+            runtime.triggeredAt = now;
+            runtime.triggerStatusNote = "Executed manually by trader";
+            runtime.summary = "Triggered manually — executing...";
+            runtime.updatedAt = now;
+        }
+        auditService.log(AuditSeverity.INFO, "BUCKET_TRIGGER", "Manual Execute Now triggered for " + bucketId);
+        EntryBucketSnapshot snap = publish(runtime);
+        Thread.ofVirtual().name("bucket-" + bucketId).start(() -> executeBucketSync(bucketId));
+        return snap;
+    }
+
+    private void evaluateRuntimeTrigger(BucketRuntime runtime, Instant now, boolean async) {
+        if (marketIndexService == null) {
+            return;
+        }
+        boolean shouldExecute = false;
+        boolean shouldNotify = false;
+        BigDecimal firedPrice = null;
+        long firedSustainedMs = 0L;
+
+        synchronized (runtime) {
+            if (runtime.status != BucketStatus.WAITING_TRIGGER
+                    || runtime.cancelRequested
+                    || runtime.priceTrigger == null) {
+                return;
+            }
+            BucketPriceTrigger trigger = runtime.priceTrigger;
+            boolean isLiveFeed = brokerRouter != null && brokerRouter.getFeedSource() == FeedSource.LIVE_FEED;
+            if (isLiveFeed && !MarketHours.isMarketOpen(now)) {
+                boolean changed = runtime.conditionMet
+                        || runtime.conditionMetSince != null
+                        || !"Paused: Market closed".equals(runtime.triggerStatusNote);
+                runtime.conditionMet = false;
+                runtime.conditionMetSince = null;
+                runtime.sustainedMs = 0L;
+                runtime.lastPublishedSustainedSec = -1L;
+                runtime.triggerStatusNote = "Paused: Market closed";
+                if (changed) {
+                    runtime.updatedAt = now;
+                    shouldNotify = true;
+                }
+            } else {
+                Optional<IndexQuote> quoteOpt = marketIndexService.getQuoteForUnderlying(trigger.underlying());
+                boolean staleLive = isLiveFeed && quoteOpt
+                        .map(q -> q.updatedAt() == null
+                                || Duration.between(q.updatedAt(), now).toMillis() > TradeGridConstants.INDEX_TRIGGER_STALE_THRESHOLD_MS)
+                        .orElse(true);
+
+                if (quoteOpt.isEmpty() || quoteOpt.get().lastPrice() == null) {
+                    String note = "Waiting for " + trigger.underlying() + " quote...";
+                    boolean changed = runtime.conditionMet || !note.equals(runtime.triggerStatusNote);
+                    runtime.conditionMet = false;
+                    runtime.conditionMetSince = null;
+                    runtime.sustainedMs = 0L;
+                    runtime.lastPublishedSustainedSec = -1L;
+                    runtime.triggerStatusNote = note;
+                    if (changed) {
+                        runtime.updatedAt = now;
+                        shouldNotify = true;
+                    }
+                } else if (staleLive) {
+                    String note = "Paused: " + trigger.underlying() + " quote stale";
+                    boolean changed = runtime.conditionMet || !note.equals(runtime.triggerStatusNote);
+                    runtime.conditionMet = false;
+                    runtime.conditionMetSince = null;
+                    runtime.sustainedMs = 0L;
+                    runtime.lastPublishedSustainedSec = -1L;
+                    runtime.triggerStatusNote = note;
+                    if (changed) {
+                        runtime.updatedAt = now;
+                        shouldNotify = true;
+                    }
+                } else {
+                    BigDecimal price = quoteOpt.get().lastPrice();
+                    boolean priceChanged = runtime.lastObservedPrice == null
+                            || runtime.lastObservedPrice.compareTo(price) != 0;
+                    runtime.lastObservedPrice = price;
+
+                    if (!trigger.matches(price)) {
+                        String note = "Watching " + trigger.underlying() + " (" + price + ")";
+                        boolean changed = priceChanged || runtime.conditionMet || !note.equals(runtime.triggerStatusNote);
+                        runtime.conditionMet = false;
+                        runtime.conditionMetSince = null;
+                        runtime.sustainedMs = 0L;
+                        runtime.lastPublishedSustainedSec = -1L;
+                        runtime.triggerStatusNote = note;
+                        if (changed) {
+                            runtime.updatedAt = now;
+                            shouldNotify = true;
+                        }
+                    } else {
+                        boolean newlyMet = !runtime.conditionMet;
+                        if (runtime.conditionMetSince == null) {
+                            runtime.conditionMetSince = now;
+                        }
+                        runtime.conditionMet = true;
+                        long elapsed = Math.max(0L, Duration.between(runtime.conditionMetSince, now).toMillis());
+                        runtime.sustainedMs = elapsed;
+
+                        if (elapsed >= trigger.sustainDurationMs()) {
+                            runtime.status = BucketStatus.RUNNING;
+                            runtime.triggered = true;
+                            runtime.triggeredAt = now;
+                            runtime.triggerStatusNote = "Triggered @ " + price;
+                            runtime.summary = "Triggered (" + trigger.describe() + " @ " + price + ") — executing...";
+                            runtime.updatedAt = now;
+                            shouldExecute = true;
+                            firedPrice = price;
+                            firedSustainedMs = elapsed;
+                        } else {
+                            long secBucket = elapsed / 1000L;
+                            runtime.triggerStatusNote = "Sustaining "
+                                    + BucketPriceTrigger.formatDuration(elapsed)
+                                    + " / "
+                                    + BucketPriceTrigger.formatDuration(trigger.sustainDurationMs())
+                                    + " @ " + price;
+                            if (newlyMet || priceChanged || secBucket != runtime.lastPublishedSustainedSec) {
+                                runtime.lastPublishedSustainedSec = secBucket;
+                                runtime.updatedAt = now;
+                                shouldNotify = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (shouldExecute) {
+            auditService.log(
+                    AuditSeverity.INFO,
+                    "BUCKET_TRIGGER",
+                    "Trigger FIRED for " + runtime.bucketId + ": " + runtime.priceTrigger.describe()
+                            + " (spot=" + firedPrice + ", sustained=" + firedSustainedMs + "ms)"
+            );
+            publish(runtime);
+            if (async) {
+                Thread.ofVirtual().name("bucket-" + runtime.bucketId).start(() -> executeBucketSync(runtime.bucketId));
+            } else {
+                executeBucketSync(runtime.bucketId);
+            }
+        } else if (shouldNotify) {
+            notifyListeners(runtime);
+        }
+    }
+
+    private static BucketPriceTrigger validateAndNormalizeTrigger(BucketPriceTrigger raw) {
+        if (raw == null) {
+            return null;
+        }
+        String underlying = MarketIndexService.normalizeUnderlyingName(raw.underlying());
+        if (underlying == null) {
+            throw new IllegalArgumentException("Unsupported trigger underlying: " + raw.underlying()
+                    + ". Allowed: NIFTY, SENSEX, BANKNIFTY, INDIA VIX");
+        }
+        if (raw.condition() == null) {
+            throw new IllegalArgumentException("Trigger condition is required");
+        }
+        if (raw.sustainDurationMs() < 0 || raw.sustainDurationMs() > TradeGridConstants.MAX_TRIGGER_SUSTAIN_MS) {
+            throw new IllegalArgumentException("sustainDurationMs must be between 0 and "
+                    + TradeGridConstants.MAX_TRIGGER_SUSTAIN_MS);
+        }
+        if (raw.condition() == TriggerConditionType.IN_RANGE) {
+            if (raw.rangeMin() == null || raw.rangeMax() == null
+                    || raw.rangeMin().compareTo(BigDecimal.ZERO) <= 0
+                    || raw.rangeMax().compareTo(BigDecimal.ZERO) <= 0) {
+                throw new IllegalArgumentException("rangeMin and rangeMax must be > 0 for IN_RANGE trigger");
+            }
+            if (raw.rangeMin().compareTo(raw.rangeMax()) > 0) {
+                throw new IllegalArgumentException("rangeMin must be <= rangeMax");
+            }
+            return new BucketPriceTrigger(
+                    underlying,
+                    TriggerConditionType.IN_RANGE,
+                    null,
+                    raw.rangeMin().setScale(2, RoundingMode.HALF_UP),
+                    raw.rangeMax().setScale(2, RoundingMode.HALF_UP),
+                    raw.sustainDurationMs()
+            );
+        }
+        if (raw.thresholdPrice() == null || raw.thresholdPrice().compareTo(BigDecimal.ZERO) <= 0) {
+            throw new IllegalArgumentException("thresholdPrice must be > 0");
+        }
+        return new BucketPriceTrigger(
+                underlying,
+                raw.condition(),
+                raw.thresholdPrice().setScale(2, RoundingMode.HALF_UP),
+                null,
+                null,
+                raw.sustainDurationMs()
+        );
     }
 
     public EntryBucketSnapshot executeBucketSync(String bucketId) {
@@ -384,7 +712,11 @@ public class EntryBucketOrchestrator {
         synchronized (runtime) {
             if (runtime.status == BucketStatus.HALTED_NEEDS_ATTENTION
                     || runtime.status == BucketStatus.RUNNING
+                    || runtime.status == BucketStatus.WAITING_TRIGGER
                     || runtime.status == BucketStatus.RECOVERY_PAUSED) {
+                if (runtime.priceTrigger != null && !runtime.triggered) {
+                    runtime.triggerStatusNote = "Cancelled before trigger";
+                }
                 markRemainingCancelled(runtime, 0);
             }
         }
@@ -1082,7 +1414,8 @@ public class EntryBucketOrchestrator {
                 snapshot.status().name(),
                 snapshot.summary(),
                 snapshot.createdAt(),
-                snapshot.updatedAt()
+                snapshot.updatedAt(),
+                runtime.triggerJson
         );
         if (runtime.cleared) {
             return snapshot;
@@ -1091,6 +1424,16 @@ public class EntryBucketOrchestrator {
             listener.accept(snapshot);
         }
         return snapshot;
+    }
+
+    private void notifyListeners(BucketRuntime runtime) {
+        if (runtime.cleared) {
+            return;
+        }
+        EntryBucketSnapshot snapshot = runtime.toSnapshot();
+        for (Consumer<EntryBucketSnapshot> listener : listeners) {
+            listener.accept(snapshot);
+        }
     }
 
     private static boolean isRetryableMarginError(String msg) {

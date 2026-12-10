@@ -110,6 +110,9 @@ public final class TradeGridConstants {
     public static final int BUCKET_MAX_SELL_RETRIES = 3;
     public static final long BUCKET_SELL_RETRY_BACKOFF_MS = 500L;
     public static final long BUCKET_POLL_INTERVAL_MS = 50L;
+    public static final long BUCKET_TRIGGER_EVAL_INTERVAL_MS = 200L;
+    public static final long INDEX_TRIGGER_STALE_THRESHOLD_MS = 15_000L;
+    public static final long MAX_TRIGGER_SUSTAIN_MS = 86_400_000L;
 
     private TradeGridConstants() {
     }

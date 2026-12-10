@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { formatPrice } from '../format';
 import type {
   EntryBucketSnapshot,
+  IndexQuote,
   LiveDepthLevel,
   LiveDepthSnapshot,
   ManagedPosition,
@@ -22,6 +23,8 @@ interface OrdersPageProps {
   orders: OpenOrderDepthView[];
   buckets: EntryBucketSnapshot[];
   openPositions: ManagedPosition[];
+  indices?: IndexQuote[];
+  kiteConnected?: boolean;
   liveMarketClosed?: boolean;
   subscribeDepth: (listener: (updates: LiveDepthSnapshot[]) => void) => () => void;
   onOrderModified: (orderId: string, updated: OrderModifiedResult) => void;
@@ -476,6 +479,8 @@ export function OrdersPage({
   orders,
   buckets,
   openPositions,
+  indices,
+  kiteConnected = false,
   liveMarketClosed = false,
   subscribeDepth,
   onOrderModified,
@@ -574,6 +579,8 @@ export function OrdersPage({
       <EntryBucketPanel
         buckets={buckets}
         openPositions={openPositions}
+        indices={indices}
+        kiteConnected={kiteConnected}
         liveMarketClosed={liveMarketClosed}
         onUpdated={handleBucketUpdated}
       />

@@ -12,6 +12,20 @@ public record EntryBucketSnapshot(
         String summary,
         boolean legInAlert,
         Instant createdAt,
-        Instant updatedAt
+        Instant updatedAt,
+        BucketTriggerState triggerState
 ) {
+    public EntryBucketSnapshot(
+            String bucketId,
+            boolean sequential,
+            BucketBarrierMode barrierMode,
+            BucketStatus status,
+            List<ExecutionWaveSnapshot> waves,
+            String summary,
+            boolean legInAlert,
+            Instant createdAt,
+            Instant updatedAt
+    ) {
+        this(bucketId, sequential, barrierMode, status, waves, summary, legInAlert, createdAt, updatedAt, null);
+    }
 }

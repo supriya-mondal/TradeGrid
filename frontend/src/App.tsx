@@ -550,6 +550,8 @@ export default function App() {
             orders={openOrders}
             buckets={buckets}
             openPositions={mtm?.positions ?? EMPTY_POSITIONS}
+            indices={indices}
+            kiteConnected={mtm?.kiteConnected ?? false}
             liveMarketClosed={liveMarketClosed}
             subscribeDepth={subscribeDepth}
             onOrderModified={handleOrderModified}
@@ -563,6 +565,8 @@ export default function App() {
             <EntryBucketPanel
               buckets={buckets}
               openPositions={mtm?.positions ?? EMPTY_POSITIONS}
+              indices={indices}
+              kiteConnected={mtm?.kiteConnected ?? false}
               liveMarketClosed={liveMarketClosed}
               onUpdated={refresh}
             />

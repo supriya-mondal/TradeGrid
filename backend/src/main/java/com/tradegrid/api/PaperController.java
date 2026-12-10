@@ -13,6 +13,8 @@ import com.tradegrid.domain.ProductType;
 import com.tradegrid.execution.bucket.EntryBucketOrchestrator;
 import com.tradegrid.execution.chaser.SmartLimitChaserService;
 import com.tradegrid.execution.exit.SafeExitOrchestrator;
+import com.tradegrid.mtm.IndexQuote;
+import com.tradegrid.mtm.MarketIndexService;
 import com.tradegrid.mtm.RealMtmEngine;
 import com.tradegrid.persistence.PositionExclusionRepository;
 import com.tradegrid.risk.hedge.PositionExclusionService;
@@ -81,6 +83,13 @@ public class PaperController {
     ) {
     }
 
+    public record SetPaperIndexPriceRequest(
+            @NotBlank String underlying,
+            @NotNull BigDecimal price,
+            boolean pin
+    ) {
+    }
+
     private final PaperBrokerAdapter paperBrokerAdapter;
     private final DefaultInstrumentCatalog catalog;
     private final RealMtmEngine realMtmEngine;
@@ -90,6 +99,7 @@ public class PaperController {
     private final PositionExclusionService exclusionService;
     private final SafeExitOrchestrator safeExitOrchestrator;
     private final SmartLimitChaserService chaserService;
+    private final MarketIndexService marketIndexService;
 
     public PaperController(
             PaperBrokerAdapter paperBrokerAdapter,
@@ -100,7 +110,8 @@ public class PaperController {
             PositionExclusionRepository exclusionRepository,
             PositionExclusionService exclusionService,
             SafeExitOrchestrator safeExitOrchestrator,
-            SmartLimitChaserService chaserService
+            SmartLimitChaserService chaserService,
+            MarketIndexService marketIndexService
     ) {
         this.paperBrokerAdapter = paperBrokerAdapter;
         this.catalog = catalog;
@@ -111,6 +122,7 @@ public class PaperController {
         this.exclusionService = exclusionService;
         this.safeExitOrchestrator = safeExitOrchestrator;
         this.chaserService = chaserService;
+        this.marketIndexService = marketIndexService;
     }
 
     @GetMapping("/instruments")
@@ -242,5 +254,16 @@ public class PaperController {
                         + request.lots() + "L " + inst.tradingSymbol() + " @ ₹" + request.limitPrice()
         );
         return Map.of("orderId", orderId);
+    }
+
+    @PostMapping("/index-price")
+    public IndexQuote setPaperIndexPrice(@Valid @RequestBody SetPaperIndexPriceRequest request) {
+        IndexQuote quote = marketIndexService.setPaperIndexPrice(request.underlying(), request.price(), request.pin());
+        auditService.log(
+                AuditSeverity.INFO,
+                "PAPER_SCENARIO",
+                "Paper index price set: " + quote.label() + " = " + quote.lastPrice() + (request.pin() ? " (pinned)" : "")
+        );
+        return quote;
     }
 }

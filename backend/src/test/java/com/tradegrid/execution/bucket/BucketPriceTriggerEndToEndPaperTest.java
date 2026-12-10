@@ -1,0 +1,143 @@
+package com.tradegrid.execution.bucket;
+
+import com.tradegrid.broker.paper.PaperBrokerAdapter;
+import com.tradegrid.domain.DepthLevel;
+import com.tradegrid.domain.OrderBookSnapshot;
+import com.tradegrid.domain.OrderSide;
+import com.tradegrid.domain.ProductType;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+import java.math.BigDecimal;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+class BucketPriceTriggerEndToEndPaperTest {
+
+    private static Path tempDbPath;
+
+    @DynamicPropertySource
+    static void registerProps(DynamicPropertyRegistry registry) throws Exception {
+        tempDbPath = Files.createTempFile("tradegrid-bucket-trigger-e2e-", ".db");
+        registry.add("spring.datasource.url", () -> "jdbc:sqlite:" + tempDbPath.toAbsolutePath());
+        registry.add("tradegrid.paper.synthetic-tick-interval-ms", () -> "60000");
+        registry.add("tradegrid.mtm.stale-threshold-ms", () -> "15000");
+        registry.add("tradegrid.bucket.trigger-eval-interval-ms", () -> "50");
+    }
+
+    @LocalServerPort
+    private int port;
+
+    @Autowired
+    private PaperBrokerAdapter paperBrokerAdapter;
+
+    @Autowired
+    private ObjectMapper objectMapper;
+
+    private final HttpClient http = HttpClient.newHttpClient();
+
+    @BeforeEach
+    void resetPaper() {
+        paperBrokerAdapter.clearPositions();
+    }
+
+    @Test
+    void armsBasketOnNiftyThresholdAndExecutesAfterSustainInPaperMode() throws Exception {
+        Instant now = Instant.now();
+        paperBrokerAdapter.publishDepth(new OrderBookSnapshot(
+                100002L, "NIFTY27000CE",
+                List.of(new DepthLevel(new BigDecimal("41.50"), 5000, 5)),
+                List.of(new DepthLevel(new BigDecimal("42.00"), 5000, 5)),
+                new BigDecimal("42.00"), now
+        ));
+        paperBrokerAdapter.publishDepth(new OrderBookSnapshot(
+                100001L, "NIFTY26000CE",
+                List.of(new DepthLevel(new BigDecimal("128.50"), 5000, 5)),
+                List.of(new DepthLevel(new BigDecimal("129.00"), 5000, 5)),
+                new BigDecimal("128.50"), now
+        ));
+
+        // Pin NIFTY below trigger
+        postJson("/api/v1/paper/index-price", Map.of("underlying", "NIFTY", "price", 26000.0, "pin", true));
+
+        CreateBucketRequest request = new CreateBucketRequest(
+                true,
+                BucketBarrierMode.BUCKET_BARRIER,
+                List.of(
+                        new BucketLegRequest("NIFTY27000CE", ProductType.NRML, OrderSide.BUY, 1, new BigDecimal("42.00"), false),
+                        new BucketLegRequest("NIFTY26000CE", ProductType.NRML, OrderSide.SELL, 1, new BigDecimal("128.50"), false)
+                ),
+                new BucketPriceTrigger("NIFTY", TriggerConditionType.ABOVE_OR_EQUAL, new BigDecimal("26100.00"), null, null, 300L)
+        );
+
+        JsonNode armed = postJson("/api/v1/buckets", request);
+        String bucketId = armed.path("bucketId").asText();
+        assertThat(armed.path("status").asText()).isEqualTo("WAITING_TRIGGER");
+        assertThat(armed.path("triggerState").path("conditionMet").asBoolean()).isFalse();
+
+        // Move NIFTY above 26100 and let 300ms sustain elapse
+        postJson("/api/v1/paper/index-price", Map.of("underlying", "NIFTY", "price", 26120.0, "pin", true));
+
+        JsonNode completed = awaitBucketCompleted(bucketId);
+        assertThat(completed.path("triggerState").path("triggered").asBoolean()).isTrue();
+
+        HttpRequest dashReq = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + "/api/v1/dashboard/snapshot"))
+                .GET()
+                .build();
+        HttpResponse<String> dashResp = http.send(dashReq, HttpResponse.BodyHandlers.ofString());
+        assertThat(dashResp.statusCode()).isEqualTo(200);
+        JsonNode dash = objectMapper.readTree(dashResp.body());
+        assertThat(dash.path("mtm").path("positions").size()).isEqualTo(2);
+    }
+
+    private JsonNode postJson(String path, Object body) throws Exception {
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + path))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body)))
+                .build();
+        HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString());
+        assertThat(resp.statusCode()).isBetween(200, 299);
+        return objectMapper.readTree(resp.body());
+    }
+
+    private JsonNode awaitBucketCompleted(String bucketId) throws Exception {
+        long deadline = System.currentTimeMillis() + 8000L;
+        while (System.currentTimeMillis() < deadline) {
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create("http://localhost:" + port + "/api/v1/buckets"))
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() == 200) {
+                JsonNode list = objectMapper.readTree(resp.body());
+                for (JsonNode b : list) {
+                    if (bucketId.equals(b.path("bucketId").asText())
+                            && "COMPLETED".equals(b.path("status").asText())) {
+                        return b;
+                    }
+                }
+            }
+            Thread.sleep(50L);
+        }
+        throw new AssertionError("Timed out waiting for bucket " + bucketId + " to complete");
+    }
+}

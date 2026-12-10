@@ -125,8 +125,31 @@ export interface RiskStatusSnapshot {
 }
 
 export type BucketBarrierMode = 'BUCKET_BARRIER' | 'PAIRED_BY_OPTION_TYPE';
+export type TriggerConditionType = 'ABOVE_OR_EQUAL' | 'BELOW_OR_EQUAL' | 'IN_RANGE';
+
+export interface BucketPriceTrigger {
+  underlying: string;
+  condition: TriggerConditionType;
+  thresholdPrice: number | null;
+  rangeMin: number | null;
+  rangeMax: number | null;
+  sustainDurationMs: number;
+}
+
+export interface BucketTriggerState {
+  trigger: BucketPriceTrigger;
+  lastObservedPrice: number | null;
+  conditionMet: boolean;
+  conditionMetSince: string | null;
+  sustainedMs: number;
+  triggered: boolean;
+  triggeredAt: string | null;
+  statusNote: string;
+}
+
 export type BucketStatus =
   | 'DRAFT'
+  | 'WAITING_TRIGGER'
   | 'RUNNING'
   | 'COMPLETED'
   | 'HALTED_NEEDS_ATTENTION'
@@ -184,6 +207,7 @@ export interface EntryBucketSnapshot {
   legInAlert: boolean;
   createdAt: string;
   updatedAt: string;
+  triggerState?: BucketTriggerState | null;
 }
 
 export interface BucketPreviewResponse {

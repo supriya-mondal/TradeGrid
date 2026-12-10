@@ -237,6 +237,7 @@ public class KiteBrokerAdapter implements BrokerAdapter {
             }
         }
         disconnectTicker();
+        catalog.clearLiveInstruments();
         sessionRepository.deleteAll();
         this.kiteConnect = null;
         this.userId = null;
@@ -805,7 +806,11 @@ public class KiteBrokerAdapter implements BrokerAdapter {
                     )) {
                         Instrument domainInst = KiteTickMapper.toDomainInstrument(ki);
                         if (domainInst != null) {
-                            catalog.register(domainInst);
+                            TradeGridConstants.IndexDerivativeSpec spec = TradeGridConstants.specFor(domainInst.underlying());
+                            if (spec != null && spec.exchange() != domainInst.exchange()) {
+                                continue;
+                            }
+                            catalog.registerLive(domainInst);
                             tokenToSymbol.put(domainInst.token(), domainInst.tradingSymbol());
                             registered++;
                         }

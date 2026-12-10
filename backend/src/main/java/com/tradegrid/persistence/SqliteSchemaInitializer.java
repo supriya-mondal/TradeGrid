@@ -161,10 +161,12 @@ public class SqliteSchemaInitializer {
                     barrier_mode TEXT NOT NULL,
                     status TEXT NOT NULL,
                     summary TEXT,
+                    trigger_json TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
                 """);
+        addColumnIfMissing("entry_buckets", "trigger_json TEXT");
 
         jdbcTemplate.execute("""
                 CREATE TABLE IF NOT EXISTS entry_bucket_legs (

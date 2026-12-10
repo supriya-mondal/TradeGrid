@@ -77,7 +77,7 @@ public final class KiteTickMapper {
             return null;
         }
         LocalDate expiry = kiteInst.getExpiry() != null
-                ? kiteInst.getExpiry().toInstant().atZone(IST).toLocalDate()
+                ? kiteInst.getExpiry().toInstant().atZone(ZoneId.systemDefault()).toLocalDate()
                 : LocalDate.now(IST);
         BigDecimal strike = kiteInst.getStrike() != null && !kiteInst.getStrike().isBlank()
                 ? new BigDecimal(kiteInst.getStrike().trim())

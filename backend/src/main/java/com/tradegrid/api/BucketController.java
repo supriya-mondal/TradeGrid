@@ -56,6 +56,11 @@ public class BucketController {
         return bucketOrchestrator.retryHaltedSell(bucketId);
     }
 
+    @PostMapping("/{bucketId}/trigger-now")
+    public EntryBucketSnapshot triggerNow(@PathVariable String bucketId) {
+        return bucketOrchestrator.triggerNow(bucketId);
+    }
+
     @DeleteMapping("/{bucketId}")
     public Map<String, Object> removeBucket(@PathVariable String bucketId) {
         bucketOrchestrator.removeBucket(bucketId);

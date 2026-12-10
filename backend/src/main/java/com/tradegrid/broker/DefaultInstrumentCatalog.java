@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -38,6 +39,8 @@ public class DefaultInstrumentCatalog {
     private final Map<Long, Instrument> byToken = new ConcurrentHashMap<>();
     private final Map<String, Instrument> fallbackBySymbol = new ConcurrentHashMap<>();
     private final Map<Long, Instrument> fallbackByToken = new ConcurrentHashMap<>();
+    private final Set<String> defaultSymbols = ConcurrentHashMap.newKeySet();
+    private final Set<String> liveSymbols = ConcurrentHashMap.newKeySet();
 
     public DefaultInstrumentCatalog() {
         LocalDate niftyExpiry = LocalDate.of(2026, 12, 10);
@@ -67,6 +70,7 @@ public class DefaultInstrumentCatalog {
         registerChain(110000L, TradeGridConstants.specFor("NIFTY"), niftyExpiry, window);
         registerChain(210000L, TradeGridConstants.specFor("BANKNIFTY"), bankNiftyExpiry, window);
         registerChain(510000L, TradeGridConstants.specFor("SENSEX"), sensexExpiry, window);
+        defaultSymbols.addAll(bySymbol.keySet());
     }
 
     private void registerChain(
@@ -155,6 +159,51 @@ public class DefaultInstrumentCatalog {
             byToken.remove(oldPrimary.token(), oldPrimary);
         }
         byToken.put(instrument.token(), instrument);
+    }
+
+    public void registerLive(Instrument instrument) {
+        if (instrument == null) {
+            return;
+        }
+        register(instrument);
+        liveSymbols.add(instrument.tradingSymbol());
+    }
+
+    public void clearLiveInstruments() {
+        liveSymbols.clear();
+        for (Map.Entry<String, Instrument> entry : List.copyOf(bySymbol.entrySet())) {
+            if (!defaultSymbols.contains(entry.getKey())) {
+                bySymbol.remove(entry.getKey(), entry.getValue());
+                byToken.remove(entry.getValue().token(), entry.getValue());
+            }
+        }
+    }
+
+    public boolean hasLiveInstruments(String underlying, Exchange expectedExchange) {
+        if (underlying == null || underlying.isBlank() || liveSymbols.isEmpty()) {
+            return false;
+        }
+        for (String sym : liveSymbols) {
+            Instrument inst = bySymbol.get(sym);
+            if (inst != null
+                    && underlying.equalsIgnoreCase(inst.underlying())
+                    && (expectedExchange == null || inst.exchange() == expectedExchange)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public List<Instrument> instrumentsForUnderlying(String underlying, Exchange expectedExchange, boolean preferLive) {
+        if (underlying == null || underlying.isBlank()) {
+            return List.of();
+        }
+        boolean useLiveOnly = preferLive && hasLiveInstruments(underlying, expectedExchange);
+        return bySymbol.values().stream()
+                .filter(inst -> underlying.equalsIgnoreCase(inst.underlying()))
+                .filter(inst -> expectedExchange == null || inst.exchange() == expectedExchange)
+                .filter(inst -> !useLiveOnly || liveSymbols.contains(inst.tradingSymbol()))
+                .toList();
     }
 
     public Optional<Instrument> findBySymbol(String symbol) {
