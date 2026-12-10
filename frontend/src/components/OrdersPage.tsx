@@ -582,6 +582,7 @@ export function OrdersPage({
         indices={indices}
         kiteConnected={kiteConnected}
         liveMarketClosed={liveMarketClosed}
+        subscribeDepth={subscribeDepth}
         onUpdated={handleBucketUpdated}
       />
     </section>

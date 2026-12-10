@@ -392,6 +392,7 @@ public class OrderController {
         rateLimiter.acquire();
         broker.modifyOrder(orderId, roundedPrice, newQty);
         chaserService.notifyManualModify(orderId, roundedPrice);
+        bucketOrchestrator.notifyOrderModified(orderId, roundedPrice, newQty);
         auditService.log(
                 AuditSeverity.INFO,
                 "MANUAL_ORDER",

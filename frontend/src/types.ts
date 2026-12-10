@@ -250,6 +250,11 @@ export interface InstrumentQuote {
   bestAsk: number | null;
   ltp: number | null;
   source: string;
+  underlying?: string;
+  strike?: number;
+  expiry?: string;
+  optionType?: 'CE' | 'PE';
+  lotSize?: number;
 }
 
 export type ActivePage = 'POSITIONS' | 'ORDERS';

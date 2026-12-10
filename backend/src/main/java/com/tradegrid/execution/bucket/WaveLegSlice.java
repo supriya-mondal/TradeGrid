@@ -71,4 +71,31 @@ public record WaveLegSlice(
                 newMessage
         );
     }
+
+    public WaveLegSlice withModifiedOrder(
+            int newLots,
+            int newQuantity,
+            BigDecimal newLimitPrice,
+            boolean newUseChaser,
+            String newMessage
+    ) {
+        return new WaveLegSlice(
+                waveLegId,
+                legId,
+                tradingSymbol,
+                optionType,
+                product,
+                side,
+                newLots,
+                newQuantity,
+                filledQty,
+                newLimitPrice,
+                newUseChaser,
+                orderId,
+                chaserId,
+                status,
+                retryCount,
+                newMessage
+        );
+    }
 }

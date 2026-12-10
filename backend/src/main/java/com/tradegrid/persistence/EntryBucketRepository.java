@@ -71,6 +71,41 @@ public class EntryBucketRepository {
         );
     }
 
+    public synchronized void updateBucketDefinition(
+            String bucketId,
+            boolean sequential,
+            String barrierMode,
+            String status,
+            String summary,
+            Instant updatedAt,
+            String triggerJson
+    ) {
+        jdbcTemplate.update(
+                """
+                UPDATE entry_buckets
+                SET sequential = ?,
+                    barrier_mode = ?,
+                    status = ?,
+                    summary = ?,
+                    trigger_json = ?,
+                    updated_at = ?
+                WHERE bucket_id = ?
+                """,
+                sequential ? 1 : 0,
+                barrierMode,
+                status,
+                summary,
+                triggerJson,
+                updatedAt.toString(),
+                bucketId
+        );
+    }
+
+    public synchronized void deleteLegsAndWaves(String bucketId) {
+        jdbcTemplate.update("DELETE FROM entry_bucket_legs WHERE bucket_id = ?", bucketId);
+        jdbcTemplate.update("DELETE FROM execution_waves WHERE bucket_id = ?", bucketId);
+    }
+
     public synchronized void saveLeg(
             String legId,
             String bucketId,

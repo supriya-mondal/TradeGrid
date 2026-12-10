@@ -101,4 +101,42 @@ class InstrumentQuotesLiveFallbackTest {
         assertThat(second.get(0).ltp()).isEqualByComparingTo("127.80");
         verify(kiteBrokerAdapter, times(1)).fetchLiveOptionQuotes(anyList());
     }
+
+    @Test
+    void quotesInSimulatorModeSubscribesTokensForLiveSyntheticTicks() {
+        DefaultInstrumentCatalog catalog = new DefaultInstrumentCatalog();
+        Instrument nifty26000Ce = catalog.findBySymbol("NIFTY26000CE").orElseThrow();
+
+        TradeGridProperties props = new TradeGridProperties(
+                ExecutionMode.PAPER,
+                new TradeGridProperties.KiteProperties("", "", "http://localhost:9091", ""),
+                new TradeGridProperties.MtmProperties(3000L, 500L),
+                new TradeGridProperties.StreamProperties(50L),
+                new TradeGridProperties.ScopeProperties(List.of("NIFTY")),
+                new TradeGridProperties.PaperProperties(500L)
+        );
+        Clock clock = Clock.fixed(Instant.parse("2026-12-07T12:00:00Z"), ZoneOffset.UTC);
+
+        when(brokerRouter.getMode()).thenReturn(ExecutionMode.PAPER);
+        when(brokerRouter.getFeedSource()).thenReturn(FeedSource.SIMULATOR);
+        OrderBookSnapshot simSnap = new OrderBookSnapshot(
+                nifty26000Ce.token(),
+                "NIFTY26000CE",
+                List.of(new DepthLevel(new BigDecimal("128.00"), 650, 2)),
+                List.of(new DepthLevel(new BigDecimal("128.50"), 650, 2)),
+                new BigDecimal("128.25"),
+                clock.instant()
+        );
+        when(realMtmEngine.getLatestDepth(nifty26000Ce.token())).thenReturn(Optional.empty());
+        when(paperBrokerAdapter.getOrInitQuote(nifty26000Ce)).thenReturn(simSnap);
+
+        InstrumentController controller = new InstrumentController(
+                catalog, props, kiteBrokerAdapter, realMtmEngine, brokerRouter, paperBrokerAdapter, clock
+        );
+
+        List<InstrumentController.InstrumentQuoteItem> res = controller.quotes(List.of("NIFTY26000CE"));
+        assertThat(res).hasSize(1);
+        assertThat(res.get(0).ltp()).isEqualByComparingTo("128.25");
+        verify(paperBrokerAdapter, times(1)).subscribeDepth(Set.of(nifty26000Ce.token()));
+    }
 }

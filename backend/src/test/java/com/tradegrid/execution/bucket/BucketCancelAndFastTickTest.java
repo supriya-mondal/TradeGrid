@@ -151,8 +151,7 @@ class BucketCancelAndFastTickTest {
         JsonNode created = postJson("/api/v1/buckets", request);
         String bucketId = created.path("bucketId").asText();
 
-        JsonNode openOrders = awaitOpenOrdersCount(1);
-        String restingSellId = openOrders.get(0).path("orderId").asText();
+        String restingSellId = awaitOpenOrderBySide("SELL").path("orderId").asText();
 
         HttpResponse<String> delResp = http.send(
                 HttpRequest.newBuilder()
@@ -254,6 +253,20 @@ class BucketCancelAndFastTickTest {
             Thread.sleep(30L);
         }
         throw new AssertionError("Timed out waiting for at least " + minCount + " open orders");
+    }
+
+    private JsonNode awaitOpenOrderBySide(String side) throws Exception {
+        long deadline = System.currentTimeMillis() + 8000L;
+        while (System.currentTimeMillis() < deadline) {
+            JsonNode arr = getJson("/api/v1/orders/open");
+            for (JsonNode ord : arr) {
+                if (side.equals(ord.path("side").asText())) {
+                    return ord;
+                }
+            }
+            Thread.sleep(30L);
+        }
+        throw new AssertionError("Timed out waiting for open " + side + " order");
     }
 
     private void awaitNoBuckets(String bucketId) throws Exception {

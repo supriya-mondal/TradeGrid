@@ -568,6 +568,7 @@ export default function App() {
               indices={indices}
               kiteConnected={mtm?.kiteConnected ?? false}
               liveMarketClosed={liveMarketClosed}
+              subscribeDepth={subscribeDepth}
               onUpdated={refresh}
             />
 

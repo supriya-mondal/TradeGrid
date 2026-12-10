@@ -56,7 +56,12 @@ public class InstrumentController {
             BigDecimal bestBid,
             BigDecimal bestAsk,
             BigDecimal ltp,
-            String source
+            String source,
+            String underlying,
+            BigDecimal strike,
+            LocalDate expiry,
+            String optionType,
+            int lotSize
     ) {
     }
 
@@ -183,6 +188,11 @@ public class InstrumentController {
                 java.util.Map<String, OrderBookSnapshot> fetched = kiteBrokerAdapter.fetchLiveOptionQuotes(missing);
                 fetched.values().forEach(realMtmEngine::onDepthUpdate);
             }
+        } else if (brokerRouter.getFeedSource() == FeedSource.SIMULATOR && !resolved.isEmpty()) {
+            java.util.Set<Long> tokens = resolved.stream()
+                    .map(Instrument::token)
+                    .collect(java.util.stream.Collectors.toSet());
+            paperBrokerAdapter.subscribeDepth(tokens);
         }
         return resolved.stream()
                 .map(inst -> {
@@ -193,7 +203,18 @@ public class InstrumentController {
                     BigDecimal bestBid = firstValidPrice(depth != null ? depth.bids() : null);
                     BigDecimal bestAsk = firstValidPrice(depth != null ? depth.asks() : null);
                     BigDecimal ltp = depth != null ? depth.ltp() : null;
-                    return new InstrumentQuoteItem(inst.tradingSymbol(), bestBid, bestAsk, ltp, mode);
+                    return new InstrumentQuoteItem(
+                            inst.tradingSymbol(),
+                            bestBid,
+                            bestAsk,
+                            ltp,
+                            mode,
+                            inst.underlying(),
+                            inst.strike(),
+                            inst.expiry(),
+                            inst.optionType() != null ? inst.optionType().name() : null,
+                            Math.max(1, inst.lotSize())
+                    );
                 })
                 .toList();
     }

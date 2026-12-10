@@ -9,10 +9,26 @@ import type {
   Instrument,
   InstrumentChainResponse,
   InstrumentQuote,
+  LiveDepthSnapshot,
   ManagedPosition,
   TriggerConditionType,
   UnderlyingInfo,
+  WaveLegSlice,
+  WaveLegStatus,
 } from '../types';
+
+interface SliceEditState {
+  bucketId: string;
+  waveLegId: string;
+  tradingSymbol: string;
+  side: 'BUY' | 'SELL';
+  status: WaveLegStatus;
+  limitPrice: string;
+  lots: number;
+  useChaser: boolean;
+  saving: boolean;
+  error: string | null;
+}
 
 interface EntryBucketPanelProps {
   buckets: EntryBucketSnapshot[];
@@ -20,6 +36,7 @@ interface EntryBucketPanelProps {
   indices?: IndexQuote[];
   kiteConnected?: boolean;
   liveMarketClosed?: boolean;
+  subscribeDepth?: (listener: (updates: LiveDepthSnapshot[]) => void) => () => void;
   onUpdated: () => void;
 }
 
@@ -42,6 +59,77 @@ function formatExpiryOption(isoDate: string): string {
   } catch {
     return isoDate;
   }
+}
+
+function formatExpiryShortOption(isoDate: string): string {
+  try {
+    const dt = new Date(`${isoDate}T00:00:00`);
+    if (Number.isNaN(dt.getTime())) return isoDate;
+    const day = dt.getDate();
+    const mon = dt.toLocaleString('en-US', { month: 'short' });
+    return `${day} ${mon}`;
+  } catch {
+    return isoDate;
+  }
+}
+
+function gcd(a: number, b: number): number {
+  let x = Math.abs(Math.round(a));
+  let y = Math.abs(Math.round(b));
+  while (y !== 0) {
+    const t = y;
+    y = x % y;
+    x = t;
+  }
+  return x || 1;
+}
+
+function detectStrategyName(
+  legs: Array<{ side: 'BUY' | 'SELL'; optionType: 'CE' | 'PE'; strike?: number; expiry?: string }>,
+): string | null {
+  if (legs.length === 0) return null;
+  if (legs.length === 1) {
+    const [a] = legs;
+    if (a.side === 'BUY') return a.optionType === 'CE' ? 'Long Call' : 'Long Put';
+    return a.optionType === 'CE' ? 'Short Call' : 'Short Put';
+  }
+  if (legs.length === 2) {
+    const [a, b] = legs;
+    if (a.expiry && b.expiry && a.expiry !== b.expiry && a.optionType === b.optionType && a.strike === b.strike && a.side !== b.side) {
+      return 'Calendar Spread';
+    }
+    if (a.optionType === 'CE' && b.optionType === 'CE' && a.side !== b.side && a.strike != null && b.strike != null) {
+      const buyLeg = a.side === 'BUY' ? a : b;
+      const sellLeg = a.side === 'SELL' ? a : b;
+      if (buyLeg.strike! < sellLeg.strike!) return 'Bull Call Spread';
+      if (buyLeg.strike! > sellLeg.strike!) return 'Bear Call Spread';
+    }
+    if (a.optionType === 'PE' && b.optionType === 'PE' && a.side !== b.side && a.strike != null && b.strike != null) {
+      const buyLeg = a.side === 'BUY' ? a : b;
+      const sellLeg = a.side === 'SELL' ? a : b;
+      if (buyLeg.strike! < sellLeg.strike!) return 'Bull Put Spread';
+      if (buyLeg.strike! > sellLeg.strike!) return 'Bear Put Spread';
+    }
+    if (a.optionType !== b.optionType && a.side === b.side) {
+      if (a.strike != null && b.strike != null && a.strike === b.strike) {
+        return a.side === 'BUY' ? 'Long Straddle' : 'Short Straddle';
+      }
+      return a.side === 'BUY' ? 'Long Strangle' : 'Short Strangle';
+    }
+  }
+  if (legs.length === 4) {
+    const sells = legs.filter((l) => l.side === 'SELL');
+    const buys = legs.filter((l) => l.side === 'BUY');
+    if (sells.length === 2 && buys.length === 2) {
+      const sellCe = sells.find((l) => l.optionType === 'CE');
+      const sellPe = sells.find((l) => l.optionType === 'PE');
+      if (sellCe && sellPe && sellCe.strike != null && sellPe.strike != null) {
+        if (sellCe.strike === sellPe.strike) return 'Iron Fly';
+        return 'Iron Condor';
+      }
+    }
+  }
+  return null;
 }
 
 function inferOptionTypeFromSymbol(symbol: string): 'CE' | 'PE' {
@@ -90,18 +178,22 @@ function formatTriggerRule(trigger: BucketPriceTrigger): string {
 
 interface DraftLeg {
   id: string;
+  selected: boolean;
   tradingSymbol: string;
+  expiry?: string;
   strike?: number;
   optionType?: 'CE' | 'PE';
   product: 'NRML' | 'MIS';
   side: 'BUY' | 'SELL';
   lots: number;
   desiredLimitPrice: string;
+  priceLocked?: boolean;
 }
 
 const DEFAULT_LEGS: DraftLeg[] = [
   {
     id: 'leg-1',
+    selected: true,
     tradingSymbol: 'NIFTY27000CE',
     strike: 27000,
     optionType: 'CE',
@@ -109,9 +201,11 @@ const DEFAULT_LEGS: DraftLeg[] = [
     side: 'BUY',
     lots: 1,
     desiredLimitPrice: '43.00',
+    priceLocked: false,
   },
   {
     id: 'leg-2',
+    selected: true,
     tradingSymbol: 'NIFTY26000CE',
     strike: 26000,
     optionType: 'CE',
@@ -119,6 +213,7 @@ const DEFAULT_LEGS: DraftLeg[] = [
     side: 'SELL',
     lots: 1,
     desiredLimitPrice: '128.00',
+    priceLocked: false,
   },
 ];
 
@@ -128,6 +223,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
   indices,
   kiteConnected = false,
   liveMarketClosed = false,
+  subscribeDepth,
   onUpdated,
 }: EntryBucketPanelProps) {
   const triggerUnderlyingId = useId();
@@ -147,6 +243,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
   const [selectedExpiry, setSelectedExpiry] = useState('');
   const [atmInput, setAtmInput] = useState('');
   const [chain, setChain] = useState<InstrumentChainResponse | null>(null);
+  const [chainsByExpiry, setChainsByExpiry] = useState<Record<string, InstrumentChainResponse>>({});
   const [loadingChain, setLoadingChain] = useState(false);
 
   const [legs, setLegs] = useState<DraftLeg[]>(DEFAULT_LEGS);
@@ -171,10 +268,27 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
   const [pickerSearch, setPickerSearch] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [editingBucketId, setEditingBucketId] = useState<string | null>(null);
+  const [editingSlice, setEditingSlice] = useState<SliceEditState | null>(null);
 
+  const builderRef = useRef<HTMLDivElement>(null);
   const pickerContainerRef = useRef<HTMLDivElement>(null);
   const pickerSearchInputRef = useRef<HTMLInputElement>(null);
   const activeStrikeRowRef = useRef<HTMLDivElement>(null);
+  const selectAllRef = useRef<HTMLInputElement>(null);
+  const focusedPriceLegIdRef = useRef<string | null>(null);
+  const trackedSymbolsSetRef = useRef<Set<string>>(new Set());
+
+  const selectedLegs = useMemo(() => legs.filter((l) => l.selected), [legs]);
+  const selectedLegsRef = useRef<DraftLeg[]>(selectedLegs);
+  selectedLegsRef.current = selectedLegs;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate =
+        selectedLegs.length > 0 && selectedLegs.length < legs.length;
+    }
+  }, [selectedLegs.length, legs.length]);
 
   useEffect(() => {
     if (!builderOpen) return;
@@ -230,6 +344,10 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
       .then((data: InstrumentChainResponse | null) => {
         if (!data || data.underlying !== selectedUnderlying) return;
         setChain(data);
+        setChainsByExpiry((prev) => ({
+          ...prev,
+          [`${data.underlying}|${data.expiry ?? ''}`]: data,
+        }));
         if (data.expiry && (!selectedExpiry || !data.availableExpiries.includes(selectedExpiry))) {
           setSelectedExpiry(data.expiry);
         }
@@ -238,9 +356,20 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
           prev.map((leg, idx) => {
             const exact = bySymbol.get(leg.tradingSymbol);
             if (exact) {
-              return { ...leg, strike: exact.strike, optionType: exact.optionType };
+              return {
+                ...leg,
+                expiry: exact.expiry ?? data.expiry ?? leg.expiry,
+                strike: exact.strike,
+                optionType: exact.optionType,
+              };
             }
             if (data.instruments.length === 0) {
+              return leg;
+            }
+            const shouldRemap =
+              !leg.tradingSymbol.startsWith(data.underlying) ||
+              (leg.expiry != null && leg.expiry === data.expiry && !editingBucketId);
+            if (!shouldRemap) {
               return leg;
             }
             const targetOptType: 'CE' | 'PE' =
@@ -264,6 +393,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
             return {
               ...leg,
               tradingSymbol: best.tradingSymbol,
+              expiry: best.expiry ?? data.expiry ?? leg.expiry,
               strike: best.strike,
               optionType: best.optionType,
             };
@@ -278,23 +408,67 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
     return () => controller.abort();
   }, [builderOpen, selectedUnderlying, selectedExpiry, atmInput, kiteConnected]);
 
-  const legSymbolsKey = Array.from(new Set(legs.map((l) => l.tradingSymbol))).join(',');
+  const trackedSymbolsKey = useMemo(() => {
+    const symbols = new Set<string>();
+    if (builderOpen) {
+      for (const l of legs) {
+        if (l.tradingSymbol) symbols.add(l.tradingSymbol);
+      }
+    }
+    for (const b of buckets) {
+      if (b.status === 'COMPLETED' || b.status === 'CANCELLED') continue;
+      for (const w of b.waves) {
+        for (const s of w.legs) {
+          if (s.tradingSymbol) symbols.add(s.tradingSymbol);
+        }
+      }
+    }
+    return Array.from(symbols).sort().join(',');
+  }, [builderOpen, legs, buckets]);
+
+  trackedSymbolsSetRef.current = useMemo(
+    () => new Set(trackedSymbolsKey ? trackedSymbolsKey.split(',') : []),
+    [trackedSymbolsKey],
+  );
 
   useEffect(() => {
-    if (!builderOpen || !legSymbolsKey) return;
+    if (!trackedSymbolsKey) return;
     let disposed = false;
 
     const loadQuotes = () => {
-      fetch(`/api/v1/instruments/quotes?symbols=${encodeURIComponent(legSymbolsKey)}`)
+      fetch(`/api/v1/instruments/quotes?symbols=${encodeURIComponent(trackedSymbolsKey)}`)
         .then((res) => (res.ok ? res.json() : []))
         .then((items: InstrumentQuote[]) => {
-          if (disposed || !Array.isArray(items)) return;
+          if (disposed || !Array.isArray(items) || items.length === 0) return;
+          const bySym = new Map<string, InstrumentQuote>();
+          for (const q of items) {
+            bySym.set(q.tradingSymbol, q);
+          }
           setQuotesBySymbol((prev) => {
             const next = { ...prev };
             for (const q of items) {
               next[q.tradingSymbol] = q;
             }
             return next;
+          });
+          setLegs((prev) => {
+            let changed = false;
+            const next = prev.map((leg) => {
+              if (leg.priceLocked || focusedPriceLegIdRef.current === leg.id) return leg;
+              const q = bySym.get(leg.tradingSymbol);
+              const px =
+                (q?.ltp != null && q.ltp > 0 ? q.ltp : null) ??
+                (leg.side === 'BUY' ? q?.bestAsk : q?.bestBid);
+              if (px != null && px > 0) {
+                const pxStr = px.toFixed(2);
+                if (leg.desiredLimitPrice !== pxStr) {
+                  changed = true;
+                  return { ...leg, desiredLimitPrice: pxStr };
+                }
+              }
+              return leg;
+            });
+            return changed ? next : prev;
           });
         })
         .catch(() => {});
@@ -311,7 +485,70 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [builderOpen, legSymbolsKey, liveMarketClosed]);
+  }, [trackedSymbolsKey, liveMarketClosed]);
+
+  useEffect(() => {
+    if (!subscribeDepth) return;
+    return subscribeDepth((updates) => {
+      if (!updates || updates.length === 0) return;
+      const tracked = trackedSymbolsSetRef.current;
+      if (tracked.size === 0) return;
+
+      const relevant = updates.filter((u) => u.tradingSymbol && tracked.has(u.tradingSymbol));
+      if (relevant.length === 0) return;
+
+      const ltpBySym = new Map<string, number>();
+      setQuotesBySymbol((prev) => {
+        let next: Record<string, InstrumentQuote> | null = null;
+        for (const snap of relevant) {
+          const sym = snap.tradingSymbol;
+          const existing = prev[sym];
+          const nextLtp = snap.ltp > 0 ? snap.ltp : (existing?.ltp ?? null);
+          const nextBid = snap.bids[0]?.price ?? existing?.bestBid ?? null;
+          const nextAsk = snap.asks[0]?.price ?? existing?.bestAsk ?? null;
+          if (nextLtp != null && nextLtp > 0) {
+            ltpBySym.set(sym, nextLtp);
+          }
+          if (
+            existing &&
+            existing.ltp === nextLtp &&
+            existing.bestBid === nextBid &&
+            existing.bestAsk === nextAsk
+          ) {
+            continue;
+          }
+          if (!next) next = { ...prev };
+          next[sym] = {
+            ...(existing ?? { tradingSymbol: sym, bestBid: null, bestAsk: null, ltp: null, source: 'STREAM' }),
+            tradingSymbol: sym,
+            ltp: nextLtp,
+            bestBid: nextBid,
+            bestAsk: nextAsk,
+          };
+        }
+        return next ?? prev;
+      });
+
+      if (ltpBySym.size > 0) {
+        setLegs((prev) => {
+          let changed = false;
+          const next = prev.map((leg) => {
+            if (leg.priceLocked || focusedPriceLegIdRef.current === leg.id) return leg;
+            const liveLtp = ltpBySym.get(leg.tradingSymbol);
+            if (liveLtp != null && liveLtp > 0) {
+              const pxStr = liveLtp.toFixed(2);
+              if (leg.desiredLimitPrice !== pxStr) {
+                changed = true;
+                return { ...leg, desiredLimitPrice: pxStr };
+              }
+            }
+            return leg;
+          });
+          return changed ? next : prev;
+        });
+      }
+    });
+  }, [subscribeDepth]);
 
   const validateTriggerFields = (): string | null => {
     if (!triggerEnabled) return null;
@@ -362,9 +599,26 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
     };
   };
 
+  const previewStructureKey = useMemo(
+    () =>
+      selectedLegs
+        .map(
+          (l) =>
+            `${l.tradingSymbol}|${l.product}|${l.side}|${l.lots}|${Number(l.desiredLimitPrice) > 0 ? 1 : 0}`,
+        )
+        .join(';'),
+    [selectedLegs],
+  );
+
   useEffect(() => {
-    if (!builderOpen || legs.length === 0) return;
-    const valid = legs.every((l) => l.lots > 0 && Number(l.desiredLimitPrice) > 0);
+    const activeSelected = selectedLegsRef.current;
+    if (!builderOpen || activeSelected.length === 0) {
+      setPreview(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
+      return;
+    }
+    const valid = activeSelected.every((l) => l.lots > 0 && Number(l.desiredLimitPrice) > 0);
     if (!valid) {
       setPreview(null);
       setPreviewLoading(false);
@@ -380,6 +634,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
     const controller = new AbortController();
     setPreviewLoading(true);
     const timer = window.setTimeout(() => {
+      const latestSelected = selectedLegsRef.current;
       fetch('/api/v1/buckets/preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -388,7 +643,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
           sequential,
           barrierMode,
           priceTrigger,
-          legs: legs.map((l) => ({
+          legs: latestSelected.map((l) => ({
             tradingSymbol: l.tradingSymbol,
             product: l.product,
             side: l.side,
@@ -423,7 +678,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
     };
   }, [
     builderOpen,
-    legs,
+    previewStructureKey,
     sequential,
     barrierMode,
     triggerEnabled,
@@ -440,6 +695,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
   const handleUnderlyingChange = (nextUnderlying: string) => {
     setSelectedUnderlying(nextUnderlying);
     setChain(null);
+    setChainsByExpiry({});
     setOpenPickerLegId(null);
     const info = underlyings.find((u) => u.underlying === nextUnderlying);
     setSelectedExpiry(info?.expiries[0] ?? '');
@@ -452,9 +708,15 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
   const activeChain = chain?.underlying === selectedUnderlying ? chain : null;
   const chainInstruments: Instrument[] = activeChain?.instruments ?? [];
 
-  const strikeRows = useMemo<StrikeRow[]>(() => {
+  const getChainForLeg = (leg: DraftLeg): InstrumentChainResponse | null => {
+    const key = `${selectedUnderlying}|${leg.expiry ?? selectedExpiry}`;
+    return chainsByExpiry[key] ?? activeChain;
+  };
+
+  const getStrikeRowsForChain = (targetChain: InstrumentChainResponse | null): StrikeRow[] => {
+    const instruments = targetChain?.instruments ?? [];
     const map = new Map<number, StrikeRow>();
-    for (const inst of chainInstruments) {
+    for (const inst of instruments) {
       let row = map.get(inst.strike);
       if (!row) {
         row = { strike: inst.strike };
@@ -467,13 +729,61 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
       }
     }
     return Array.from(map.values()).sort((a, b) => a.strike - b.strike);
-  }, [chainInstruments]);
+  };
+
+  const strikeRows = useMemo<StrikeRow[]>(() => {
+    return getStrikeRowsForChain(activeChain);
+  }, [activeChain]);
+
+  const ensureChainForExpiry = async (
+    underlying: string,
+    expiry: string,
+  ): Promise<InstrumentChainResponse | null> => {
+    const cacheKey = `${underlying}|${expiry}`;
+    if (chainsByExpiry[cacheKey]) {
+      return chainsByExpiry[cacheKey];
+    }
+    try {
+      const params = new URLSearchParams({
+        underlying,
+        strikesAroundAtm: '20',
+      });
+      if (expiry) {
+        params.set('expiry', expiry);
+      }
+      const atmNum = Number(atmInput);
+      if (atmInput.trim() !== '' && Number.isFinite(atmNum) && atmNum > 0) {
+        params.set('atmOverride', String(atmNum));
+      }
+      const res = await fetch(`/api/v1/instruments/chain?${params.toString()}`);
+      if (!res.ok) return null;
+      const data: InstrumentChainResponse | null = await res.json();
+      if (!data || data.underlying !== underlying) return null;
+      setChainsByExpiry((prev) => ({
+        ...prev,
+        [`${data.underlying}|${data.expiry ?? expiry}`]: data,
+      }));
+      return data;
+    } catch {
+      return null;
+    }
+  };
+
+  const openPickerLeg = useMemo(
+    () => legs.find((l) => l.id === openPickerLegId) ?? null,
+    [legs, openPickerLegId],
+  );
+  const openPickerChain = openPickerLeg ? getChainForLeg(openPickerLeg) : activeChain;
+  const openPickerStrikeRows = useMemo(
+    () => getStrikeRowsForChain(openPickerChain),
+    [openPickerChain],
+  );
 
   const filteredStrikeRows = useMemo(() => {
     const q = pickerSearch.trim();
-    if (!q) return strikeRows;
-    return strikeRows.filter((r) => String(r.strike).includes(q));
-  }, [strikeRows, pickerSearch]);
+    if (!q) return openPickerStrikeRows;
+    return openPickerStrikeRows.filter((r) => String(r.strike).includes(q));
+  }, [openPickerStrikeRows, pickerSearch]);
 
   useEffect(() => {
     if (!openPickerLegId) return;
@@ -546,7 +856,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
   };
 
   const addLeg = () => {
-    const atmStrike = chain?.atmStrike;
+    const atmStrike = activeChain?.atmStrike;
     const defaultInst =
       (atmStrike != null
         ? chainInstruments.find((i) => i.strike === atmStrike && i.optionType === 'CE')
@@ -556,11 +866,16 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
     const initialPx = existingQuote?.ltp ?? existingQuote?.bestAsk ?? existingQuote?.bestBid;
     const nextLeg: DraftLeg = {
       id: `leg-${Date.now()}`,
+      selected: true,
       tradingSymbol: fallbackSym,
+      expiry: defaultInst?.expiry ?? (selectedExpiry || activeChain?.expiry || undefined),
+      strike: defaultInst?.strike,
+      optionType: defaultInst?.optionType ?? inferOptionTypeFromSymbol(fallbackSym),
       product: 'NRML',
       side: 'BUY',
       lots: 1,
       desiredLimitPrice: initialPx != null && initialPx > 0 ? initialPx.toFixed(2) : '50.00',
+      priceLocked: false,
     };
     setLegs((prev) => [...prev, nextLeg]);
     warnIfDuplicates([nextLeg]);
@@ -579,7 +894,73 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
   };
 
   const removeLeg = (id: string) => {
-    setLegs((prev) => (prev.length > 1 ? prev.filter((l) => l.id !== id) : prev));
+    setLegs((prev) => prev.filter((l) => l.id !== id));
+    if (openPickerLegId === id) {
+      setOpenPickerLegId(null);
+    }
+  };
+
+  const handleToggleSelectAll = () => {
+    const allSelected = legs.length > 0 && selectedLegs.length === legs.length;
+    setLegs((prev) => prev.map((l) => ({ ...l, selected: !allSelected })));
+  };
+
+  const handleToggleLegSelected = (id: string) => {
+    setLegs((prev) => prev.map((l) => (l.id === id ? { ...l, selected: !l.selected } : l)));
+  };
+
+  const handleClearLegs = () => {
+    setLegs([]);
+    setOpenPickerLegId(null);
+    setPreview(null);
+    setPreviewError(null);
+  };
+
+  const handleResetPrices = async () => {
+    const missingSymbols: string[] = [];
+    setLegs((prev) =>
+      prev.map((leg) => {
+        if (!leg.selected) return leg;
+        const q = quotesBySymbol[leg.tradingSymbol];
+        const px =
+          (q?.ltp != null && q.ltp > 0 ? q.ltp : null) ??
+          (leg.side === 'BUY' ? q?.bestAsk : q?.bestBid);
+        if (px != null && px > 0) {
+          return { ...leg, desiredLimitPrice: px.toFixed(2), priceLocked: false };
+        }
+        missingSymbols.push(leg.tradingSymbol);
+        return { ...leg, priceLocked: false };
+      }),
+    );
+    const uniqueMissing = Array.from(new Set(missingSymbols));
+    if (uniqueMissing.length === 0) return;
+    try {
+      const res = await fetch(
+        `/api/v1/instruments/quotes?symbols=${encodeURIComponent(uniqueMissing.join(','))}`,
+      );
+      if (!res.ok) return;
+      const items: InstrumentQuote[] = await res.json();
+      if (!Array.isArray(items) || items.length === 0) return;
+      const fetchedMap = new Map(items.map((q) => [q.tradingSymbol, q]));
+      setQuotesBySymbol((prev) => {
+        const next = { ...prev };
+        for (const q of items) next[q.tradingSymbol] = q;
+        return next;
+      });
+      setLegs((prev) =>
+        prev.map((leg) => {
+          if (!leg.selected) return leg;
+          const q = fetchedMap.get(leg.tradingSymbol);
+          if (!q) return leg;
+          const px =
+            (q.ltp != null && q.ltp > 0 ? q.ltp : null) ??
+            (leg.side === 'BUY' ? q.bestAsk : q.bestBid);
+          return px != null && px > 0 ? { ...leg, desiredLimitPrice: px.toFixed(2), priceLocked: false } : leg;
+        }),
+      );
+    } catch {
+      // ignore transient errors
+    }
   };
 
   const updateLeg = <K extends keyof DraftLeg>(id: string, key: K, value: DraftLeg[K]) => {
@@ -597,6 +978,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
     side: 'BUY' | 'SELL',
     quote: InstrumentQuote | undefined,
     preferredPrice?: number | null,
+    lockPrice = false,
   ) => {
     if (!quote) return;
     const price =
@@ -604,20 +986,31 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
       (quote.ltp != null && quote.ltp > 0 ? quote.ltp : null) ??
       (side === 'BUY' ? quote.bestAsk : quote.bestBid);
     if (price != null && price > 0) {
-      updateLeg(legId, 'desiredLimitPrice', price.toFixed(2));
+      setLegs((prev) =>
+        prev.map((l) =>
+          l.id === legId
+            ? { ...l, desiredLimitPrice: price.toFixed(2), priceLocked: lockPrice }
+            : l,
+        ),
+      );
     }
   };
 
   const handleLegSymbolChange = async (leg: DraftLeg, nextSymbol: string) => {
-    const matched = chainInstruments.find((i) => i.tradingSymbol === nextSymbol);
+    const legChain = getChainForLeg(leg);
+    const matched = (legChain?.instruments ?? chainInstruments).find(
+      (i) => i.tradingSymbol === nextSymbol,
+    );
     setLegs((prev) =>
       prev.map((l) =>
         l.id === leg.id
           ? {
               ...l,
               tradingSymbol: nextSymbol,
+              expiry: matched?.expiry ?? l.expiry,
               strike: matched?.strike ?? l.strike,
               optionType: matched?.optionType ?? inferOptionTypeFromSymbol(nextSymbol),
+              priceLocked: false,
             }
           : l,
       ),
@@ -642,6 +1035,62 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
     }
   };
 
+  const handleLegExpiryChange = async (leg: DraftLeg, nextExpiry: string) => {
+    setSelectedExpiry(nextExpiry);
+    setOpenPickerLegId(null);
+    updateLeg(leg.id, 'expiry', nextExpiry);
+    const targetChain = await ensureChainForExpiry(selectedUnderlying, nextExpiry);
+    if (!targetChain || targetChain.instruments.length === 0) return;
+
+    const optType = resolveLegOptionType(leg);
+    const anchorStrike = resolveLegStrike(leg) ?? targetChain.atmStrike;
+    const sameType = targetChain.instruments.filter((i) => i.optionType === optType);
+    const pool = sameType.length > 0 ? sameType : targetChain.instruments;
+    let best = pool[0];
+    let bestDiff = Math.abs(best.strike - anchorStrike);
+    for (const candidate of pool) {
+      const diff = Math.abs(candidate.strike - anchorStrike);
+      if (diff < bestDiff) {
+        best = candidate;
+        bestDiff = diff;
+      }
+    }
+    setLegs((prev) =>
+      prev.map((l) =>
+        l.id === leg.id
+          ? {
+              ...l,
+              tradingSymbol: best.tradingSymbol,
+              expiry: best.expiry ?? nextExpiry,
+              strike: best.strike,
+              optionType: best.optionType,
+              priceLocked: false,
+            }
+          : l,
+      ),
+    );
+    warnIfDuplicates([{ ...leg, tradingSymbol: best.tradingSymbol }]);
+    const existing = quotesBySymbol[best.tradingSymbol];
+    if (existing && existing.ltp != null && existing.ltp > 0) {
+      applyQuotePriceForLeg(leg.id, leg.side, existing);
+      return;
+    }
+    try {
+      const res = await fetch(
+        `/api/v1/instruments/quotes?symbols=${encodeURIComponent(best.tradingSymbol)}`,
+      );
+      if (!res.ok) return;
+      const items: InstrumentQuote[] = await res.json();
+      if (items.length > 0) {
+        const q = items[0];
+        setQuotesBySymbol((prev) => ({ ...prev, [q.tradingSymbol]: q }));
+        applyQuotePriceForLeg(leg.id, leg.side, q);
+      }
+    } catch {
+      // ignore quote lookup errors
+    }
+  };
+
   const selectLegInstrument = (leg: DraftLeg, inst: Instrument) => {
     setOpenPickerLegId(null);
     setPickerSearch('');
@@ -649,29 +1098,37 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
   };
 
   const resolveLegOptionType = (leg: DraftLeg): 'CE' | 'PE' => {
-    const matched = chainInstruments.find((i) => i.tradingSymbol === leg.tradingSymbol);
+    const legChain = getChainForLeg(leg);
+    const matched = (legChain?.instruments ?? chainInstruments).find(
+      (i) => i.tradingSymbol === leg.tradingSymbol,
+    );
     return matched?.optionType ?? leg.optionType ?? inferOptionTypeFromSymbol(leg.tradingSymbol);
   };
 
   const resolveLegStrike = (leg: DraftLeg): number | undefined => {
-    const matched = chainInstruments.find((i) => i.tradingSymbol === leg.tradingSymbol);
+    const legChain = getChainForLeg(leg);
+    const matched = (legChain?.instruments ?? chainInstruments).find(
+      (i) => i.tradingSymbol === leg.tradingSymbol,
+    );
     return matched?.strike ?? leg.strike;
   };
 
   const stepLegStrike = (leg: DraftLeg, delta: -1 | 1) => {
-    if (strikeRows.length === 0) return;
+    const legChain = getChainForLeg(leg);
+    const rows = getStrikeRowsForChain(legChain);
+    if (rows.length === 0) return;
     const optType = resolveLegOptionType(leg);
-    const curStrike = resolveLegStrike(leg) ?? activeChain?.atmStrike;
-    let idx = strikeRows.findIndex((r) => r.strike === curStrike);
+    const curStrike = resolveLegStrike(leg) ?? legChain?.atmStrike;
+    let idx = rows.findIndex((r) => r.strike === curStrike);
     if (idx < 0 && curStrike != null) {
-      idx = strikeRows.reduce(
+      idx = rows.reduce(
         (bestIdx, r, i) =>
-          Math.abs(r.strike - curStrike) < Math.abs(strikeRows[bestIdx].strike - curStrike) ? i : bestIdx,
+          Math.abs(r.strike - curStrike) < Math.abs(rows[bestIdx].strike - curStrike) ? i : bestIdx,
         0,
       );
     }
-    const nextIdx = Math.max(0, Math.min(strikeRows.length - 1, idx + delta));
-    const targetRow = strikeRows[nextIdx];
+    const nextIdx = Math.max(0, Math.min(rows.length - 1, idx + delta));
+    const targetRow = rows[nextIdx];
     const targetInst = optType === 'CE' ? (targetRow?.ce ?? targetRow?.pe) : (targetRow?.pe ?? targetRow?.ce);
     if (targetInst && targetInst.tradingSymbol !== leg.tradingSymbol) {
       void handleLegSymbolChange(leg, targetInst.tradingSymbol);
@@ -681,14 +1138,106 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
   const toggleLegOptionType = (leg: DraftLeg, nextType: 'CE' | 'PE') => {
     const curType = resolveLegOptionType(leg);
     if (curType === nextType) return;
+    const legChain = getChainForLeg(leg);
+    const rows = getStrikeRowsForChain(legChain);
     const curStrike = resolveLegStrike(leg);
     const row =
-      strikeRows.find((r) => r.strike === curStrike) ??
-      strikeRows.find((r) => r.strike === activeChain?.atmStrike) ??
-      strikeRows[0];
+      rows.find((r) => r.strike === curStrike) ??
+      rows.find((r) => r.strike === legChain?.atmStrike) ??
+      rows[0];
     const targetInst = nextType === 'CE' ? row?.ce : row?.pe;
     if (targetInst) {
       void handleLegSymbolChange(leg, targetInst.tradingSymbol);
+    }
+  };
+
+  const handleShiftSelectedStrikes = async (delta: -1 | 1) => {
+    if (selectedLegs.length === 0) return;
+    const updatedLegs: DraftLeg[] = [];
+    const symbolsToFetch: string[] = [];
+
+    setLegs((prev) =>
+      prev.map((leg) => {
+        if (!leg.selected) return leg;
+        const legChain = getChainForLeg(leg);
+        const rows = getStrikeRowsForChain(legChain);
+        if (rows.length === 0) return leg;
+        const optType = resolveLegOptionType(leg);
+        const curStrike = resolveLegStrike(leg) ?? legChain?.atmStrike;
+        let idx = rows.findIndex((r) => r.strike === curStrike);
+        if (idx < 0 && curStrike != null) {
+          idx = rows.reduce(
+            (bestIdx, r, i) =>
+              Math.abs(r.strike - curStrike) < Math.abs(rows[bestIdx].strike - curStrike)
+                ? i
+                : bestIdx,
+            0,
+          );
+        }
+        const nextIdx = Math.max(0, Math.min(rows.length - 1, idx + delta));
+        const targetRow = rows[nextIdx];
+        const targetInst =
+          optType === 'CE' ? (targetRow?.ce ?? targetRow?.pe) : (targetRow?.pe ?? targetRow?.ce);
+        if (!targetInst || targetInst.tradingSymbol === leg.tradingSymbol) return leg;
+
+        const q = quotesBySymbol[targetInst.tradingSymbol];
+        const px =
+          q && q.ltp != null && q.ltp > 0
+            ? q.ltp
+            : q
+              ? leg.side === 'BUY'
+                ? q.bestAsk
+                : q.bestBid
+              : null;
+        if (px == null || px <= 0) {
+          symbolsToFetch.push(targetInst.tradingSymbol);
+        }
+        const nextLeg: DraftLeg = {
+          ...leg,
+          tradingSymbol: targetInst.tradingSymbol,
+          expiry: targetInst.expiry ?? leg.expiry,
+          strike: targetInst.strike,
+          optionType: targetInst.optionType,
+          desiredLimitPrice: px != null && px > 0 ? px.toFixed(2) : leg.desiredLimitPrice,
+          priceLocked: false,
+        };
+        updatedLegs.push(nextLeg);
+        return nextLeg;
+      }),
+    );
+
+    if (updatedLegs.length > 0) {
+      warnIfDuplicates(updatedLegs);
+    }
+
+    const uniqueSymbols = Array.from(new Set(symbolsToFetch));
+    if (uniqueSymbols.length === 0) return;
+    try {
+      const res = await fetch(
+        `/api/v1/instruments/quotes?symbols=${encodeURIComponent(uniqueSymbols.join(','))}`,
+      );
+      if (!res.ok) return;
+      const items: InstrumentQuote[] = await res.json();
+      if (!Array.isArray(items) || items.length === 0) return;
+      const fetchedMap = new Map(items.map((q) => [q.tradingSymbol, q]));
+      setQuotesBySymbol((prev) => {
+        const next = { ...prev };
+        for (const q of items) next[q.tradingSymbol] = q;
+        return next;
+      });
+      setLegs((prev) =>
+        prev.map((leg) => {
+          if (!leg.selected) return leg;
+          const q = fetchedMap.get(leg.tradingSymbol);
+          if (!q) return leg;
+          const px =
+            (q.ltp != null && q.ltp > 0 ? q.ltp : null) ??
+            (leg.side === 'BUY' ? q.bestAsk : q.bestBid);
+          return px != null && px > 0 ? { ...leg, desiredLimitPrice: px.toFixed(2), priceLocked: false } : leg;
+        }),
+      );
+    } catch {
+      // ignore transient errors
     }
   };
 
@@ -697,9 +1246,224 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
       const next = !prev;
       if (next) {
         warnIfDuplicates(legs);
+      } else {
+        setEditingBucketId(null);
       }
       return next;
     });
+  };
+
+  const handleCancelEdit = () => {
+    setEditingBucketId(null);
+    setPreviewError(null);
+  };
+
+  const handleStartEditBucket = async (bucket: EntryBucketSnapshot) => {
+    const legMap = new Map<
+      string,
+      {
+        legId: string;
+        tradingSymbol: string;
+        optionType: 'CE' | 'PE';
+        product: 'NRML' | 'MIS';
+        side: 'BUY' | 'SELL';
+        lots: number;
+        limitPrice: number;
+        useChaser: boolean;
+      }
+    >();
+
+    for (const wave of bucket.waves) {
+      for (const slice of wave.legs) {
+        const existing = legMap.get(slice.legId);
+        if (existing) {
+          existing.lots += slice.lots;
+        } else {
+          legMap.set(slice.legId, {
+            legId: slice.legId,
+            tradingSymbol: slice.tradingSymbol,
+            optionType: slice.optionType,
+            product: slice.product,
+            side: slice.side,
+            lots: slice.lots,
+            limitPrice: slice.limitPrice,
+            useChaser: slice.useChaser,
+          });
+        }
+      }
+    }
+
+    const groupedLegs = Array.from(legMap.values());
+    const symbols = Array.from(new Set(groupedLegs.map((l) => l.tradingSymbol)));
+    let metaBySym: Record<string, InstrumentQuote> = {};
+    if (symbols.length > 0) {
+      try {
+        const res = await fetch(
+          `/api/v1/instruments/quotes?symbols=${encodeURIComponent(symbols.join(','))}`,
+        );
+        if (res.ok) {
+          const items: InstrumentQuote[] = await res.json();
+          if (Array.isArray(items)) {
+            metaBySym = Object.fromEntries(items.map((q) => [q.tradingSymbol, q]));
+            setQuotesBySymbol((prev) => ({ ...prev, ...metaBySym }));
+          }
+        }
+      } catch {
+        // ignore quote lookup errors; fallback to symbol inference
+      }
+    }
+
+    const firstMeta = groupedLegs.map((l) => metaBySym[l.tradingSymbol]).find((m) => m?.underlying);
+    const inferredUnderlying =
+      firstMeta?.underlying ??
+      underlyings.find((u) => groupedLegs[0]?.tradingSymbol.startsWith(u.underlying))?.underlying ??
+      selectedUnderlying;
+    const firstExpiry = firstMeta?.expiry ?? selectedExpiry;
+
+    const hydratedLegs: DraftLeg[] = groupedLegs.map((g, idx) => {
+      const meta = metaBySym[g.tradingSymbol];
+      return {
+        id: `edit-${g.legId}-${idx}`,
+        selected: true,
+        tradingSymbol: g.tradingSymbol,
+        expiry: meta?.expiry ?? firstExpiry,
+        strike: meta?.strike,
+        optionType: meta?.optionType ?? g.optionType,
+        product: g.product,
+        side: g.side,
+        lots: g.lots,
+        desiredLimitPrice: Number(g.limitPrice).toFixed(2),
+        priceLocked: true,
+      };
+    });
+
+    setSelectedUnderlying(inferredUnderlying);
+    if (firstExpiry) {
+      setSelectedExpiry(firstExpiry);
+    }
+    setChain(null);
+    setChainsByExpiry({});
+    setOpenPickerLegId(null);
+    setLegs(hydratedLegs);
+    setSequential(bucket.sequential);
+    setBarrierMode(bucket.barrierMode);
+
+    const trig = bucket.triggerState?.trigger;
+    if (trig) {
+      setTriggerEnabled(true);
+      setTriggerUnderlying(trig.underlying);
+      setTriggerUnderlyingCustom(true);
+      setTriggerCondition(trig.condition);
+      if (trig.condition === 'IN_RANGE') {
+        setTriggerRangeMin(trig.rangeMin != null ? String(trig.rangeMin) : '');
+        setTriggerRangeMax(trig.rangeMax != null ? String(trig.rangeMax) : '');
+      } else {
+        setTriggerThreshold(trig.thresholdPrice != null ? String(trig.thresholdPrice) : '');
+      }
+      if (trig.sustainDurationMs >= 60000 && trig.sustainDurationMs % 60000 === 0) {
+        setSustainValue(String(trig.sustainDurationMs / 60000));
+        setSustainUnit('min');
+      } else {
+        setSustainValue(String(Math.round(trig.sustainDurationMs / 1000)));
+        setSustainUnit('sec');
+      }
+      setUseChaserOnTrigger(groupedLegs.some((l) => l.useChaser));
+    } else {
+      setTriggerEnabled(false);
+    }
+
+    setPreviewError(null);
+    setTriggerFieldError(null);
+    setEditingBucketId(bucket.bucketId);
+    setBuilderOpen(true);
+    window.setTimeout(() => {
+      builderRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 0);
+  };
+
+  const handleStartEditSlice = (bucketId: string, slice: WaveLegSlice) => {
+    if (editingSlice?.waveLegId === slice.waveLegId) {
+      setEditingSlice(null);
+      return;
+    }
+    setEditingSlice({
+      bucketId,
+      waveLegId: slice.waveLegId,
+      tradingSymbol: slice.tradingSymbol,
+      side: slice.side,
+      status: slice.status,
+      limitPrice: Number(slice.limitPrice).toFixed(2),
+      lots: slice.lots,
+      useChaser: slice.useChaser,
+      saving: false,
+      error: null,
+    });
+    fetch(`/api/v1/instruments/quotes?symbols=${encodeURIComponent(slice.tradingSymbol)}`)
+      .then((res) => (res.ok ? res.json() : []))
+      .then((items: InstrumentQuote[]) => {
+        if (Array.isArray(items) && items.length > 0) {
+          setQuotesBySymbol((prev) => ({ ...prev, [items[0].tradingSymbol]: items[0] }));
+        }
+      })
+      .catch(() => {});
+  };
+
+  const handleSaveSliceEdit = async (andRetry = false) => {
+    if (!editingSlice) return;
+    const parsedPrice = Number(editingSlice.limitPrice);
+    if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
+      setEditingSlice((prev) => (prev ? { ...prev, error: 'Enter limit price > 0' } : null));
+      return;
+    }
+    if (editingSlice.status !== 'CHASING' && (!Number.isFinite(editingSlice.lots) || editingSlice.lots < 1)) {
+      setEditingSlice((prev) => (prev ? { ...prev, error: 'Lots must be >= 1' } : null));
+      return;
+    }
+
+    setEditingSlice((prev) => (prev ? { ...prev, saving: true, error: null } : null));
+    try {
+      const payload: { limitPrice: number; lots?: number; useChaser?: boolean } = {
+        limitPrice: parsedPrice,
+      };
+      if (editingSlice.status !== 'CHASING') {
+        payload.lots = Math.round(editingSlice.lots);
+        payload.useChaser = editingSlice.useChaser;
+      }
+      const res = await fetch(
+        `/api/v1/buckets/${encodeURIComponent(editingSlice.bucketId)}/legs/${encodeURIComponent(editingSlice.waveLegId)}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      );
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `HTTP ${res.status}`);
+      }
+      if (andRetry) {
+        const retryRes = await fetch(
+          `/api/v1/buckets/${encodeURIComponent(editingSlice.bucketId)}/retry-sell`,
+          { method: 'POST' },
+        );
+        if (!retryRes.ok) {
+          const body = await retryRes.json().catch(() => ({}));
+          throw new Error(body.error || `Retry HTTP ${retryRes.status}`);
+        }
+      }
+      setEditingSlice(null);
+      onUpdated();
+    } catch (err) {
+      setEditingSlice((prev) =>
+        prev
+          ? {
+              ...prev,
+              saving: false,
+              error: err instanceof Error ? err.message : 'Failed to modify leg',
+            }
+          : null,
+      );
+    }
   };
 
   const seedTriggerPricesFromSpot = (underlyingName: string, force = false) => {
@@ -730,6 +1494,7 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
   };
 
   const handleSubmitBucket = async () => {
+    if (selectedLegs.length === 0) return;
     if (triggerEnabled) {
       const err = validateTriggerFields();
       if (err) {
@@ -742,14 +1507,18 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
     setPreviewError(null);
     setTriggerFieldError(null);
     try {
-      const res = await fetch('/api/v1/buckets', {
-        method: 'POST',
+      const endpoint = editingBucketId
+        ? `/api/v1/buckets/${encodeURIComponent(editingBucketId)}`
+        : '/api/v1/buckets';
+      const method = editingBucketId ? 'PUT' : 'POST';
+      const res = await fetch(endpoint, {
+        method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           sequential,
           barrierMode,
           priceTrigger,
-          legs: legs.map((l) => ({
+          legs: selectedLegs.map((l) => ({
             tradingSymbol: l.tradingSymbol,
             product: l.product,
             side: l.side,
@@ -762,6 +1531,10 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.error || `HTTP ${res.status}`);
+      }
+      if (editingBucketId) {
+        setEditingBucketId(null);
+        setBuilderOpen(false);
       }
       onUpdated();
     } catch (err) {
@@ -813,8 +1586,52 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
 
   const currentInfo = underlyings.find((u) => u.underlying === selectedUnderlying);
   const expiries = activeChain?.availableExpiries ?? currentInfo?.expiries ?? [];
+  const strikeStep = activeChain?.strikeStep ?? currentInfo?.strikeStep ?? 50;
   const hasFinishedBuckets = buckets.some((b) => b.status !== 'RUNNING' && b.status !== 'WAITING_TRIGGER');
   const triggerSpotQuote = findIndexQuote(indices, triggerUnderlying);
+
+  const strategyName = useMemo(() => {
+    return detectStrategyName(
+      selectedLegs.map((l) => ({
+        side: l.side,
+        optionType: resolveLegOptionType(l),
+        strike: resolveLegStrike(l),
+        expiry: l.expiry ?? selectedExpiry,
+      })),
+    );
+  }, [selectedLegs, selectedExpiry, chainsByExpiry, activeChain]);
+
+  const basketSummary = useMemo(() => {
+    if (selectedLegs.length === 0) {
+      return { netUnitPrice: 0, netPremium: 0, hasAllLotSizes: false };
+    }
+    const validLots = selectedLegs.map((l) => Math.max(1, Math.round(Number(l.lots) || 1)));
+    const lotsGcd = validLots.reduce((acc, v) => gcd(acc, v), validLots[0]);
+
+    let netUnitPrice = 0;
+    let netPremium = 0;
+    let hasAllLotSizes = true;
+
+    for (let i = 0; i < selectedLegs.length; i += 1) {
+      const leg = selectedLegs[i];
+      const px = Number(leg.desiredLimitPrice) || 0;
+      const sign = leg.side === 'SELL' ? 1 : -1;
+      const ratioLots = validLots[i] / lotsGcd;
+      netUnitPrice += sign * px * ratioLots;
+
+      const legChain = getChainForLeg(leg);
+      const inst = (legChain?.instruments ?? chainInstruments).find(
+        (c) => c.tradingSymbol === leg.tradingSymbol,
+      );
+      if (inst && inst.lotSize > 0) {
+        netPremium += sign * px * validLots[i] * inst.lotSize;
+      } else {
+        hasAllLotSizes = false;
+      }
+    }
+
+    return { netUnitPrice, netPremium, hasAllLotSizes };
+  }, [selectedLegs, chainsByExpiry, activeChain, chainInstruments]);
 
   return (
     <section className="basket-panel" aria-label="Order Basket">
@@ -841,302 +1658,532 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
       </div>
 
       {builderOpen && (
-        <div className="basket-builder">
-          <div className="basket-index-bar">
-            <select
-              className="exit-seq-select"
-              aria-label="Underlying Index"
-              value={selectedUnderlying}
-              onChange={(e) => handleUnderlyingChange(e.target.value)}
-            >
-              {underlyings.length === 0 ? (
-                <>
-                  <option value="NIFTY">NIFTY</option>
-                  <option value="BANKNIFTY">BANKNIFTY</option>
-                  <option value="SENSEX">SENSEX</option>
-                </>
-              ) : (
-                underlyings.map((u) => (
-                  <option key={u.underlying} value={u.underlying}>
-                    {u.underlying}
-                  </option>
-                ))
-              )}
-            </select>
-
-            <select
-              className="exit-seq-select"
-              aria-label="Option Expiry"
-              value={selectedExpiry}
-              onChange={(e) => {
-                setSelectedExpiry(e.target.value);
-                setOpenPickerLegId(null);
-              }}
-            >
-              {expiries.length === 0 ? (
-                <option value="">Nearest Expiry</option>
-              ) : (
-                expiries.map((exp) => (
-                  <option key={exp} value={exp}>
-                    {formatExpiryOption(exp)}
-                  </option>
-                ))
-              )}
-            </select>
-
-            <div className="basket-atm-box">
-              <span className="summary-sub">ATM</span>
-              <input
-                type="number"
-                className="basket-atm-input num"
-                step={activeChain?.strikeStep ?? currentInfo?.strikeStep ?? 50}
-                aria-label="ATM Strike"
-                value={atmInput}
-                onChange={(e) => setAtmInput(e.target.value)}
-              />
-              <span className="summary-sub">
-                {loadingChain ? 'Loading...' : `±20 strikes (${strikeRows.length})`}
+        <div className="basket-builder" ref={builderRef}>
+          {editingBucketId && (
+            <div className="basket-edit-banner" role="status">
+              <span>
+                Editing <strong>{editingBucketId}</strong> (Waiting for Trigger) — update legs,
+                prices, or trigger conditions below.
               </span>
+              <button type="button" className="btn btn-sm" onClick={handleCancelEdit}>
+                Cancel Edit
+              </button>
+            </div>
+          )}
+          <div className="basket-top-bar">
+            <div className="basket-top-left">
+              <select
+                className="basket-select basket-underlying-select"
+                aria-label="Underlying Index"
+                value={selectedUnderlying}
+                onChange={(e) => handleUnderlyingChange(e.target.value)}
+              >
+                {underlyings.length === 0 ? (
+                  <>
+                    <option value="NIFTY">NIFTY</option>
+                    <option value="BANKNIFTY">BANKNIFTY</option>
+                    <option value="SENSEX">SENSEX</option>
+                  </>
+                ) : (
+                  underlyings.map((u) => (
+                    <option key={u.underlying} value={u.underlying}>
+                      {u.underlying}
+                    </option>
+                  ))
+                )}
+              </select>
+
+              <div className="basket-atm-box">
+                <span className="basket-field-label">ATM</span>
+                <input
+                  type="number"
+                  className="basket-atm-input num"
+                  step={strikeStep}
+                  aria-label="ATM Strike"
+                  value={atmInput}
+                  onChange={(e) => setAtmInput(e.target.value)}
+                />
+                <span className="basket-atm-meta num">
+                  {loadingChain ? 'Loading...' : `±20 (${strikeRows.length})`}
+                </span>
+              </div>
             </div>
 
-            <div className="basket-quick-actions">
-              <button type="button" className="btn" onClick={addLeg}>
+            <div className="basket-top-right">
+              <button
+                type="button"
+                className="basket-link-btn"
+                disabled={legs.length === 0}
+                onClick={handleClearLegs}
+              >
+                Clear Legs
+              </button>
+            </div>
+          </div>
+
+          <div className="basket-selection-bar">
+            <label className="basket-select-all">
+              <input
+                ref={selectAllRef}
+                type="checkbox"
+                checked={legs.length > 0 && selectedLegs.length === legs.length}
+                disabled={legs.length === 0}
+                onChange={handleToggleSelectAll}
+              />
+              <span className="basket-selection-text">
+                {legs.length === 0
+                  ? '0 selected'
+                  : selectedLegs.length === legs.length
+                    ? `${selectedLegs.length} selected`
+                    : `${selectedLegs.length}/${legs.length} selected`}
+                {strategyName ? ` – ${strategyName}` : ''}
+              </span>
+            </label>
+
+            <div className="basket-selection-actions">
+              <button
+                type="button"
+                className="basket-link-btn"
+                disabled={selectedLegs.length === 0}
+                onClick={handleResetPrices}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                  <path d="M3 3v5h5" />
+                  <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                  <path d="M16 16h5v5" />
+                </svg>
+                <span>Reset Prices</span>
+              </button>
+
+              <button type="button" className="basket-link-btn" onClick={addLeg}>
                 + Add Leg
               </button>
             </div>
           </div>
 
-          <div className="basket-rows">
-            {legs.map((leg) => {
-              const isBuy = leg.side === 'BUY';
-              const legOptType = resolveLegOptionType(leg);
-              const legStrike = resolveLegStrike(leg);
-              const isPickerOpen = openPickerLegId === leg.id;
-              const q = quotesBySymbol[leg.tradingSymbol];
-              const ltpPx = q?.ltp != null && q.ltp > 0 ? q.ltp : null;
-              const bookPx = q ? (isBuy ? q.bestAsk : q.bestBid) : null;
-              const showBook = bookPx != null && bookPx > 0 && bookPx !== ltpPx;
-              const tooltip = q
-                ? `LTP ${formatPrice(q.ltp)} / Bid ${formatPrice(q.bestBid)} / Ask ${formatPrice(q.bestAsk)} — Click to fill`
-                : '';
+          <div className="basket-grid">
+            <div className="basket-grid-head" aria-hidden="true">
+              <span />
+              <span>B/S</span>
+              <span>Expiry</span>
+              <span>Strike</span>
+              <span>Type</span>
+              <span>Prod</span>
+              <span>Lots</span>
+              <span>Price</span>
+              <span />
+            </div>
 
-              return (
-                <div key={leg.id} className="basket-row">
-                  <button
-                    type="button"
-                    className={`side-pill ${isBuy ? 'buy' : 'sell'}`}
-                    title="Click to toggle Buy / Sell"
-                    onClick={() => handleLegSideToggle(leg)}
-                  >
-                    {isBuy ? 'B' : 'S'}
-                  </button>
+            {legs.length === 0 ? (
+              <div className="basket-empty-rows">
+                <span>No legs in basket.</span>
+                <button type="button" className="basket-link-btn" onClick={addLeg}>
+                  + Add Leg
+                </button>
+              </div>
+            ) : (
+              legs.map((leg) => {
+                const isBuy = leg.side === 'BUY';
+                const legOptType = resolveLegOptionType(leg);
+                const legStrike = resolveLegStrike(leg);
+                const legChain = getChainForLeg(leg);
+                const legStrikeRows = getStrikeRowsForChain(legChain);
+                const legExpiry = leg.expiry ?? selectedExpiry;
+                const isPickerOpen = openPickerLegId === leg.id;
+                const q = quotesBySymbol[leg.tradingSymbol];
+                const ltpPx = q?.ltp != null && q.ltp > 0 ? q.ltp : null;
+                const bookPx = q ? (isBuy ? q.bestAsk : q.bestBid) : null;
+                const showBook = bookPx != null && bookPx > 0 && bookPx !== ltpPx;
+                const priceModified =
+                  Boolean(leg.priceLocked) &&
+                  ltpPx != null &&
+                  Math.abs((Number(leg.desiredLimitPrice) || 0) - ltpPx) > 0.009;
+                const tooltip = q
+                  ? `LTP ${formatPrice(q.ltp)} / Bid ${formatPrice(q.bestBid)} / Ask ${formatPrice(q.bestAsk)} — Click to fill`
+                  : 'Sync to live quote';
 
+                return (
                   <div
-                    className="strike-picker-wrap"
-                    ref={isPickerOpen ? pickerContainerRef : undefined}
+                    key={leg.id}
+                    className={`basket-grid-row ${leg.selected ? '' : 'is-unselected'}`}
                   >
+                    <label className="basket-row-check">
+                      <input
+                        type="checkbox"
+                        checked={leg.selected}
+                        aria-label={`Select ${leg.tradingSymbol}`}
+                        onChange={() => handleToggleLegSelected(leg.id)}
+                      />
+                    </label>
+
                     <button
                       type="button"
-                      className="strike-step-btn"
-                      title="Previous strike"
-                      aria-label="Step strike down"
-                      disabled={strikeRows.length === 0 || legStrike === strikeRows[0]?.strike}
-                      onClick={() => stepLegStrike(leg, -1)}
+                      className={`basket-bs-btn ${isBuy ? 'buy' : 'sell'}`}
+                      title="Click to toggle Buy / Sell"
+                      aria-label={`Toggle side for ${leg.tradingSymbol}, currently ${leg.side}`}
+                      onClick={() => handleLegSideToggle(leg)}
                     >
-                      −
-                    </button>
-                    <button
-                      type="button"
-                      className="strike-picker-btn num"
-                      aria-haspopup="dialog"
-                      aria-expanded={isPickerOpen}
-                      title={`${leg.tradingSymbol} — Click to open strike chain`}
-                      onClick={() => {
-                        setPickerSearch('');
-                        setOpenPickerLegId((prev) => (prev === leg.id ? null : leg.id));
-                      }}
-                    >
-                      <span>{legStrike != null ? legStrike : leg.tradingSymbol}</span>
-                      <span className="strike-caret" aria-hidden="true">▾</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="strike-step-btn"
-                      title="Next strike"
-                      aria-label="Step strike up"
-                      disabled={
-                        strikeRows.length === 0 ||
-                        legStrike === strikeRows[strikeRows.length - 1]?.strike
-                      }
-                      onClick={() => stepLegStrike(leg, 1)}
-                    >
-                      +
+                      {isBuy ? 'B' : 'S'}
                     </button>
 
-                    {isPickerOpen && (
-                      <div
-                        className="strike-popover"
-                        role="dialog"
-                        aria-label={`Select ${selectedUnderlying} strike`}
+                    <select
+                      className="basket-select basket-expiry-select"
+                      aria-label={`Expiry for ${leg.tradingSymbol}`}
+                      value={legExpiry}
+                      onChange={(e) => void handleLegExpiryChange(leg, e.target.value)}
+                    >
+                      {expiries.length === 0 ? (
+                        <option value="">Nearest</option>
+                      ) : (
+                        expiries.map((exp) => (
+                          <option key={exp} value={exp} title={formatExpiryOption(exp)}>
+                            {formatExpiryShortOption(exp)}
+                          </option>
+                        ))
+                      )}
+                    </select>
+
+                    <div
+                      className="basket-strike-group"
+                      ref={isPickerOpen ? pickerContainerRef : undefined}
+                    >
+                      <button
+                        type="button"
+                        className="basket-step-btn"
+                        title="Previous strike"
+                        aria-label="Step strike down"
+                        disabled={
+                          legStrikeRows.length === 0 || legStrike === legStrikeRows[0]?.strike
+                        }
+                        onClick={() => stepLegStrike(leg, -1)}
                       >
-                        <div className="strike-popover-head">
-                          <input
-                            ref={pickerSearchInputRef}
-                            type="text"
-                            inputMode="numeric"
-                            className="strike-search-input num"
-                            placeholder="Filter strike..."
-                            aria-label="Filter strikes"
-                            value={pickerSearch}
-                            onChange={(e) => setPickerSearch(e.target.value)}
+                        −
+                      </button>
+                      <button
+                        type="button"
+                        className="basket-strike-val num"
+                        aria-haspopup="dialog"
+                        aria-expanded={isPickerOpen}
+                        title={`${leg.tradingSymbol} — Click to open strike chain`}
+                        onClick={() => {
+                          setPickerSearch('');
+                          setOpenPickerLegId((prev) => (prev === leg.id ? null : leg.id));
+                        }}
+                      >
+                        <span>{legStrike != null ? legStrike : leg.tradingSymbol}</span>
+                        <span className="strike-caret" aria-hidden="true">▾</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="basket-step-btn"
+                        title="Next strike"
+                        aria-label="Step strike up"
+                        disabled={
+                          legStrikeRows.length === 0 ||
+                          legStrike === legStrikeRows[legStrikeRows.length - 1]?.strike
+                        }
+                        onClick={() => stepLegStrike(leg, 1)}
+                      >
+                        +
+                      </button>
+
+                      {isPickerOpen && (
+                        <div
+                          className="strike-popover"
+                          role="dialog"
+                          aria-label={`Select ${selectedUnderlying} strike`}
+                        >
+                          <div className="strike-popover-head">
+                            <input
+                              ref={pickerSearchInputRef}
+                              type="text"
+                              inputMode="numeric"
+                              className="strike-search-input num"
+                              placeholder="Filter strike..."
+                              aria-label="Filter strikes"
+                              value={pickerSearch}
+                              onChange={(e) => setPickerSearch(e.target.value)}
+                            />
+                          </div>
+                          <div className="strike-chain-header">
+                            <span>CE</span>
+                            <span>Strike</span>
+                            <span>PE</span>
+                          </div>
+                          <div className="strike-chain-list">
+                            {filteredStrikeRows.length === 0 ? (
+                              <div className="strike-chain-empty">No matching strikes</div>
+                            ) : (
+                              filteredStrikeRows.map((row) => {
+                                const isAtm = row.strike === openPickerChain?.atmStrike;
+                                const isCurrentStrike = row.strike === legStrike;
+                                const ceActive = row.ce?.tradingSymbol === leg.tradingSymbol;
+                                const peActive = row.pe?.tradingSymbol === leg.tradingSymbol;
+                                const centerInst =
+                                  legOptType === 'CE' ? (row.ce ?? row.pe) : (row.pe ?? row.ce);
+                                return (
+                                  <div
+                                    key={row.strike}
+                                    ref={
+                                      isCurrentStrike || (!legStrike && isAtm)
+                                        ? activeStrikeRowRef
+                                        : undefined
+                                    }
+                                    className={`strike-chain-row ${isAtm ? 'strike-atm-row' : ''}`}
+                                  >
+                                    <button
+                                      type="button"
+                                      className={`strike-opt-btn ce ${ceActive ? 'active' : ''}`}
+                                      disabled={!row.ce}
+                                      onClick={() => row.ce && selectLegInstrument(leg, row.ce)}
+                                    >
+                                      CE
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className={`strike-val-btn num ${isCurrentStrike ? 'active' : ''}`}
+                                      disabled={!centerInst}
+                                      onClick={() =>
+                                        centerInst && selectLegInstrument(leg, centerInst)
+                                      }
+                                    >
+                                      <span>{row.strike}</span>
+                                      {isAtm && <span className="strike-atm-badge">ATM</span>}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className={`strike-opt-btn pe ${peActive ? 'active' : ''}`}
+                                      disabled={!row.pe}
+                                      onClick={() => row.pe && selectLegInstrument(leg, row.pe)}
+                                    >
+                                      PE
+                                    </button>
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      className={`basket-type-btn ${legOptType.toLowerCase()}`}
+                      title="Click to toggle CE / PE"
+                      aria-label={`Option type ${legOptType}, click to toggle`}
+                      onClick={() => toggleLegOptionType(leg, legOptType === 'CE' ? 'PE' : 'CE')}
+                    >
+                      {legOptType}
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`basket-prod-btn ${leg.product}`}
+                      title="Click to toggle NRML / MIS"
+                      aria-label={`Product ${leg.product}, click to toggle`}
+                      onClick={() =>
+                        updateLeg(leg.id, 'product', leg.product === 'NRML' ? 'MIS' : 'NRML')
+                      }
+                    >
+                      {leg.product}
+                    </button>
+
+                    <div className="basket-lots-group">
+                      <button
+                        type="button"
+                        className="basket-step-btn"
+                        aria-label="Decrease lots"
+                        disabled={leg.lots <= 1}
+                        onClick={() => updateLeg(leg.id, 'lots', Math.max(1, (Number(leg.lots) || 1) - 1))}
+                      >
+                        −
+                      </button>
+                      <input
+                        type="number"
+                        min={1}
+                        className="basket-lots-input num"
+                        aria-label="Lots"
+                        value={leg.lots}
+                        onChange={(e) => updateLeg(leg.id, 'lots', Math.max(1, Number(e.target.value) || 1))}
+                      />
+                      <button
+                        type="button"
+                        className="basket-step-btn"
+                        aria-label="Increase lots"
+                        onClick={() => updateLeg(leg.id, 'lots', (Number(leg.lots) || 1) + 1)}
+                      >
+                        +
+                      </button>
+                    </div>
+
+                    <div className="basket-price-cell">
+                      <div className="basket-price-input-wrap">
+                        <input
+                          type="number"
+                          step="0.05"
+                          min="0.05"
+                          className="basket-price-input num"
+                          aria-label="Limit Price"
+                          value={leg.desiredLimitPrice}
+                          onFocus={() => {
+                            focusedPriceLegIdRef.current = leg.id;
+                          }}
+                          onBlur={() => {
+                            if (focusedPriceLegIdRef.current === leg.id) {
+                              focusedPriceLegIdRef.current = null;
+                            }
+                          }}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setLegs((prev) =>
+                              prev.map((l) =>
+                                l.id === leg.id
+                                  ? { ...l, desiredLimitPrice: val, priceLocked: true }
+                                  : l,
+                              ),
+                            );
+                          }}
+                        />
+                        {priceModified && (
+                          <span
+                            className="basket-price-dot"
+                            title={`Custom limit (live LTP ${formatPrice(ltpPx)})`}
+                            aria-hidden="true"
                           />
-                        </div>
-                        <div className="strike-chain-header">
-                          <span>CE</span>
-                          <span>Strike</span>
-                          <span>PE</span>
-                        </div>
-                        <div className="strike-chain-list">
-                          {filteredStrikeRows.length === 0 ? (
-                            <div className="strike-chain-empty">No matching strikes</div>
-                          ) : (
-                            filteredStrikeRows.map((row) => {
-                              const isAtm = row.strike === activeChain?.atmStrike;
-                              const isCurrentStrike = row.strike === legStrike;
-                              const ceActive = row.ce?.tradingSymbol === leg.tradingSymbol;
-                              const peActive = row.pe?.tradingSymbol === leg.tradingSymbol;
-                              const centerInst =
-                                legOptType === 'CE' ? (row.ce ?? row.pe) : (row.pe ?? row.ce);
-                              return (
-                                <div
-                                  key={row.strike}
-                                  ref={isCurrentStrike || (!legStrike && isAtm) ? activeStrikeRowRef : undefined}
-                                  className={`strike-chain-row ${isAtm ? 'strike-atm-row' : ''}`}
-                                >
-                                  <button
-                                    type="button"
-                                    className={`strike-opt-btn ce ${ceActive ? 'active' : ''}`}
-                                    disabled={!row.ce}
-                                    onClick={() => row.ce && selectLegInstrument(leg, row.ce)}
-                                  >
-                                    CE
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className={`strike-val-btn num ${isCurrentStrike ? 'active' : ''}`}
-                                    disabled={!centerInst}
-                                    onClick={() => centerInst && selectLegInstrument(leg, centerInst)}
-                                  >
-                                    <span>{row.strike}</span>
-                                    {isAtm && <span className="strike-atm-badge">ATM</span>}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className={`strike-opt-btn pe ${peActive ? 'active' : ''}`}
-                                    disabled={!row.pe}
-                                    onClick={() => row.pe && selectLegInstrument(leg, row.pe)}
-                                  >
-                                    PE
-                                  </button>
-                                </div>
-                              );
-                            })
+                        )}
+                      </div>
+                      {(ltpPx != null || showBook) && (
+                        <div className="basket-micro-quotes">
+                          {ltpPx != null && (
+                            <button
+                              type="button"
+                              className="basket-micro-quote num"
+                              title={tooltip}
+                              onClick={() => applyQuotePriceForLeg(leg.id, leg.side, q, ltpPx, false)}
+                            >
+                              LTP {ltpPx.toFixed(1)}
+                            </button>
+                          )}
+                          {showBook && (
+                            <button
+                              type="button"
+                              className="basket-micro-quote num"
+                              title={tooltip}
+                              onClick={() => applyQuotePriceForLeg(leg.id, leg.side, q, bookPx, true)}
+                            >
+                              {isBuy ? 'Ask' : 'Bid'} {bookPx.toFixed(1)}
+                            </button>
                           )}
                         </div>
-                      </div>
-                    )}
-                  </div>
+                      )}
+                    </div>
 
-                  <div className="opt-type-toggle" role="group" aria-label="Option Type">
-                    <button
-                      type="button"
-                      className={`opt-type-btn ${legOptType === 'CE' ? 'active ce' : ''}`}
-                      onClick={() => toggleLegOptionType(leg, 'CE')}
-                    >
-                      CE
-                    </button>
-                    <button
-                      type="button"
-                      className={`opt-type-btn ${legOptType === 'PE' ? 'active pe' : ''}`}
-                      onClick={() => toggleLegOptionType(leg, 'PE')}
-                    >
-                      PE
-                    </button>
-                  </div>
-
-                  <button
-                    type="button"
-                    className={`product-tag ${leg.product} product-toggle`}
-                    title="Click to toggle NRML / MIS"
-                    onClick={() =>
-                      updateLeg(leg.id, 'product', leg.product === 'NRML' ? 'MIS' : 'NRML')
-                    }
-                  >
-                    {leg.product}
-                  </button>
-
-                  <div className="basket-num-group">
-                    <span className="summary-sub">Lots</span>
-                    <input
-                      type="number"
-                      min={1}
-                      className="basket-num-input num"
-                      style={{ width: 64 }}
-                      aria-label="Lots"
-                      value={leg.lots}
-                      onChange={(e) => updateLeg(leg.id, 'lots', Number(e.target.value))}
-                    />
-                  </div>
-
-                  <div className="basket-num-group">
-                    <span className="summary-sub">₹</span>
-                    <input
-                      type="number"
-                      step="0.05"
-                      min="0.05"
-                      className="basket-num-input num"
-                      style={{ width: 84 }}
-                      aria-label="Limit Price"
-                      value={leg.desiredLimitPrice}
-                      onChange={(e) => updateLeg(leg.id, 'desiredLimitPrice', e.target.value)}
-                    />
-                  </div>
-
-                  <div className="basket-quote-pills">
-                    {ltpPx != null && (
+                    <div className="basket-row-actions">
                       <button
                         type="button"
-                        className="quote-fill-btn num"
+                        className="basket-icon-btn"
                         title={tooltip}
-                        onClick={() => applyQuotePriceForLeg(leg.id, leg.side, q, ltpPx)}
+                        aria-label={`Sync price for ${leg.tradingSymbol}`}
+                        disabled={!q || (ltpPx == null && bookPx == null)}
+                        onClick={() => applyQuotePriceForLeg(leg.id, leg.side, q, ltpPx ?? bookPx, false)}
                       >
-                        LTP {formatPrice(ltpPx)}
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                          <path d="M3 3v5h5" />
+                          <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                          <path d="M16 16h5v5" />
+                        </svg>
                       </button>
-                    )}
-                    {showBook && (
+
                       <button
                         type="button"
-                        className="quote-fill-btn num"
-                        title={tooltip}
-                        onClick={() => applyQuotePriceForLeg(leg.id, leg.side, q, bookPx)}
+                        className="basket-icon-btn danger"
+                        title="Remove leg"
+                        aria-label={`Remove ${leg.tradingSymbol}`}
+                        onClick={() => removeLeg(leg.id)}
                       >
-                        {isBuy ? 'Ask' : 'Bid'} {formatPrice(bookPx)}
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M3 6h18" />
+                          <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
+                          <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+                          <line x1="10" y1="11" x2="10" y2="17" />
+                          <line x1="14" y1="11" x2="14" y2="17" />
+                        </svg>
                       </button>
-                    )}
+                    </div>
                   </div>
+                );
+              })
+            )}
+          </div>
 
-                  <button
-                    type="button"
-                    className="basket-remove-btn"
-                    disabled={legs.length <= 1}
-                    aria-label="Remove leg"
-                    onClick={() => removeLeg(leg.id)}
-                  >
-                    ×
-                  </button>
-                </div>
-              );
-            })}
+          <div className="basket-utility-bar">
+            <div className="basket-util-group">
+              <span className="basket-field-label">Shift</span>
+              <div className="basket-shift-group">
+                <button
+                  type="button"
+                  className="basket-step-btn"
+                  title="Shift selected strikes down"
+                  aria-label="Shift selected strikes down"
+                  disabled={selectedLegs.length === 0 || strikeRows.length === 0}
+                  onClick={() => void handleShiftSelectedStrikes(-1)}
+                >
+                  −
+                </button>
+                <span className="basket-shift-val num">{strikeStep}</span>
+                <button
+                  type="button"
+                  className="basket-step-btn"
+                  title="Shift selected strikes up"
+                  aria-label="Shift selected strikes up"
+                  disabled={selectedLegs.length === 0 || strikeRows.length === 0}
+                  onClick={() => void handleShiftSelectedStrikes(1)}
+                >
+                  +
+                </button>
+              </div>
+            </div>
+
+            <span className="basket-util-divider" aria-hidden="true" />
+
+            <div className="basket-util-group">
+              <label className="one-click-toggle">
+                <input
+                  type="checkbox"
+                  checked={sequential}
+                  onChange={(e) => setSequential(e.target.checked)}
+                />
+                <span>Hedged Sequence (Buys → Sells)</span>
+              </label>
+
+              {sequential && (
+                <select
+                  className="basket-select"
+                  aria-label="Bucket Barrier Mode"
+                  value={barrierMode}
+                  onChange={(e) => setBarrierMode(e.target.value as BucketBarrierMode)}
+                >
+                  <option value="BUCKET_BARRIER">All Buys → All Sells</option>
+                  <option value="PAIRED_BY_OPTION_TYPE">Pair CE / PE</option>
+                </select>
+              )}
+            </div>
+
+            <span className="basket-util-divider" aria-hidden="true" />
+
+            <div className="basket-util-group">
+              <label className="one-click-toggle">
+                <input
+                  type="checkbox"
+                  checked={triggerEnabled}
+                  onChange={(e) => handleToggleTrigger(e.target.checked)}
+                />
+                <span>Price Trigger</span>
+              </label>
+            </div>
           </div>
 
           {previewError && (
@@ -1321,38 +2368,8 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
             </div>
           )}
 
-          <div className="basket-footer">
-            <div className="basket-footer-options">
-              <label className="one-click-toggle">
-                <input
-                  type="checkbox"
-                  checked={sequential}
-                  onChange={(e) => setSequential(e.target.checked)}
-                />
-                <span>Hedged Sequence (Buys → Sells)</span>
-              </label>
-
-              <label className="one-click-toggle">
-                <input
-                  type="checkbox"
-                  checked={triggerEnabled}
-                  onChange={(e) => handleToggleTrigger(e.target.checked)}
-                />
-                <span>Price Trigger</span>
-              </label>
-
-              {sequential && (
-                <select
-                  className="exit-seq-select"
-                  aria-label="Bucket Barrier Mode"
-                  value={barrierMode}
-                  onChange={(e) => setBarrierMode(e.target.value as BucketBarrierMode)}
-                >
-                  <option value="BUCKET_BARRIER">All Buys → All Sells</option>
-                  <option value="PAIRED_BY_OPTION_TYPE">Pair CE / PE</option>
-                </select>
-              )}
-
+          <div className="basket-footer-v2">
+            <div className="basket-footer-meta">
               {preview && (
                 <span className="wave-preview-pill">
                   {previewLoading ? 'Updating waves...' : preview.summary}
@@ -1360,20 +2377,64 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
               )}
             </div>
 
-            <button
-              type="button"
-              className="btn btn-blue"
-              disabled={submitting || legs.some((l) => l.lots <= 0 || Number(l.desiredLimitPrice) <= 0)}
-              onClick={handleSubmitBucket}
-            >
-              {triggerEnabled
-                ? submitting
-                  ? 'Arming...'
-                  : 'Arm Basket'
-                : submitting
-                  ? 'Placing...'
-                  : 'Place Basket'}
-            </button>
+            <div className="basket-footer-right">
+              {selectedLegs.length > 0 && (
+                <div className="basket-summary-metrics">
+                  <span className="basket-metric">
+                    <span className="basket-metric-label">Price</span>
+                    <strong className="num">
+                      {basketSummary.netUnitPrice >= 0 ? 'Get' : 'Pay'}{' '}
+                      ₹{Math.abs(basketSummary.netUnitPrice).toFixed(2)}
+                    </strong>
+                  </span>
+                  {basketSummary.hasAllLotSizes && (
+                    <span className="basket-metric">
+                      <span className="basket-metric-label">Premium</span>
+                      <strong className="num">
+                        {basketSummary.netPremium >= 0 ? 'Get' : 'Pay'}{' '}
+                        ₹{Math.round(Math.abs(basketSummary.netPremium)).toLocaleString('en-IN')}
+                      </strong>
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {editingBucketId && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={submitting}
+                  onClick={handleCancelEdit}
+                >
+                  Cancel Edit
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="btn btn-blue basket-cta-btn"
+                disabled={
+                  submitting ||
+                  selectedLegs.length === 0 ||
+                  selectedLegs.some((l) => l.lots <= 0 || Number(l.desiredLimitPrice) <= 0)
+                }
+                onClick={handleSubmitBucket}
+              >
+                {editingBucketId
+                  ? submitting
+                    ? 'Updating...'
+                    : triggerEnabled
+                      ? `Update Basket (${selectedLegs.length})`
+                      : `Update & Execute (${selectedLegs.length})`
+                  : triggerEnabled
+                    ? submitting
+                      ? 'Arming...'
+                      : `Arm Basket (${selectedLegs.length})`
+                    : submitting
+                      ? 'Placing...'
+                      : `Place Basket (${selectedLegs.length})`}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1412,13 +2473,22 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
                       {isWaiting ? 'WAITING TRIGGER' : bucket.status}
                     </span>
                     {isWaiting && (
-                      <button
-                        type="button"
-                        className="btn btn-blue"
-                        onClick={() => handleTriggerNow(bucket.bucketId)}
-                      >
-                        Execute Now
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => void handleStartEditBucket(bucket)}
+                        >
+                          Modify
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-blue"
+                          onClick={() => handleTriggerNow(bucket.bucketId)}
+                        >
+                          Execute Now
+                        </button>
+                      </>
                     )}
                     {isHalted && (
                       <button
@@ -1501,46 +2571,217 @@ export const EntryBucketPanel = memo(function EntryBucketPanel({
                         </span>
                       </div>
 
-                      {wave.legs.map((slice) => (
-                        <div key={slice.waveLegId} className="wave-slice-row">
-                          <div className="chaser-main">
-                            <span className={slice.side === 'BUY' ? 'buy-qty' : 'sell-qty'}>
-                              {slice.side}
-                            </span>
-                            <span className="chaser-symbol">{slice.tradingSymbol}</span>
-                            <span className="num">
-                              {slice.lots}L ({slice.filledQty}/{slice.quantity})
-                            </span>
-                            <span className="num">@ {formatPrice(slice.limitPrice)}</span>
-                            {slice.retryCount > 0 && (
-                              <span className="status-tag warn">Retry {slice.retryCount}/3</span>
-                            )}
-                          </div>
+                      {wave.legs.map((slice) => {
+                        const bucketEditable =
+                          bucket.status !== 'COMPLETED' && bucket.status !== 'CANCELLED';
+                        const sliceModifiable =
+                          bucketEditable &&
+                          (slice.status === 'PENDING' ||
+                            slice.status === 'SUBMITTED' ||
+                            slice.status === 'REJECTED' ||
+                            slice.status === 'CHASING');
+                        const isEditingThisSlice = editingSlice?.waveLegId === slice.waveLegId;
+                        const sliceQuote = quotesBySymbol[slice.tradingSymbol];
+                        const sliceLtp =
+                          sliceQuote?.ltp != null && sliceQuote.ltp > 0 ? sliceQuote.ltp : null;
+                        const sliceBook = sliceQuote
+                          ? slice.side === 'BUY'
+                            ? sliceQuote.bestAsk
+                            : sliceQuote.bestBid
+                          : null;
 
-                          <div className="chaser-right">
-                            <span
-                              className={`status-tag ${
-                                slice.status === 'REJECTED'
-                                  ? 'danger'
-                                  : slice.status === 'FILLED'
-                                    ? 'ok'
-                                    : 'warn'
-                              }`}
-                            >
-                              {slice.status}
-                            </span>
-                            {slice.status === 'SUBMITTED' && (
-                              <button
-                                type="button"
-                                className="btn btn-orange"
-                                onClick={() => handleChaseLeg(bucket.bucketId, slice.waveLegId)}
-                              >
-                                Chase Now
-                              </button>
+                        return (
+                          <div key={slice.waveLegId}>
+                            <div className="wave-slice-row">
+                              <div className="chaser-main">
+                                <span className={slice.side === 'BUY' ? 'buy-qty' : 'sell-qty'}>
+                                  {slice.side}
+                                </span>
+                                <span className="chaser-symbol">{slice.tradingSymbol}</span>
+                                <span className="num">
+                                  {slice.lots}L ({slice.filledQty}/{slice.quantity})
+                                </span>
+                                <span className="num">@ {formatPrice(slice.limitPrice)}</span>
+                                {sliceLtp != null && (
+                                  <span className="wave-slice-ltp num">
+                                    LTP {formatPrice(sliceLtp)}
+                                  </span>
+                                )}
+                                {slice.useChaser && <span className="status-tag info">CHASER</span>}
+                                {slice.retryCount > 0 && (
+                                  <span className="status-tag warn">Retry {slice.retryCount}/3</span>
+                                )}
+                              </div>
+
+                              <div className="chaser-right">
+                                <span
+                                  className={`status-tag ${
+                                    slice.status === 'REJECTED'
+                                      ? 'danger'
+                                      : slice.status === 'FILLED'
+                                        ? 'ok'
+                                        : 'warn'
+                                  }`}
+                                >
+                                  {slice.status}
+                                </span>
+                                {sliceModifiable && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() => handleStartEditSlice(bucket.bucketId, slice)}
+                                  >
+                                    {isEditingThisSlice ? 'Close' : 'Modify'}
+                                  </button>
+                                )}
+                                {slice.status === 'SUBMITTED' && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-orange"
+                                    onClick={() => handleChaseLeg(bucket.bucketId, slice.waveLegId)}
+                                  >
+                                    Chase Now
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {isEditingThisSlice && editingSlice && (
+                              <div className="wave-slice-editor" aria-label={`Modify ${slice.tradingSymbol}`}>
+                                <div className="wave-slice-editor-fields">
+                                  <label className="basket-num-group">
+                                    <span className="summary-sub">Limit ₹</span>
+                                    <input
+                                      type="number"
+                                      step="0.05"
+                                      min="0.05"
+                                      className="basket-num-input num"
+                                      style={{ width: 88 }}
+                                      value={editingSlice.limitPrice}
+                                      onChange={(e) =>
+                                        setEditingSlice((prev) =>
+                                          prev
+                                            ? { ...prev, limitPrice: e.target.value, error: null }
+                                            : null,
+                                        )
+                                      }
+                                    />
+                                  </label>
+
+                                  {sliceLtp != null && (
+                                    <button
+                                      type="button"
+                                      className="basket-micro-quote num"
+                                      onClick={() =>
+                                        setEditingSlice((prev) =>
+                                          prev
+                                            ? { ...prev, limitPrice: sliceLtp.toFixed(2), error: null }
+                                            : null,
+                                        )
+                                      }
+                                    >
+                                      LTP {sliceLtp.toFixed(2)}
+                                    </button>
+                                  )}
+                                  {sliceBook != null && sliceBook > 0 && sliceBook !== sliceLtp && (
+                                    <button
+                                      type="button"
+                                      className="basket-micro-quote num"
+                                      onClick={() =>
+                                        setEditingSlice((prev) =>
+                                          prev
+                                            ? { ...prev, limitPrice: sliceBook.toFixed(2), error: null }
+                                            : null,
+                                        )
+                                      }
+                                    >
+                                      {slice.side === 'BUY' ? 'Ask' : 'Bid'} {sliceBook.toFixed(2)}
+                                    </button>
+                                  )}
+
+                                  <label className="basket-num-group">
+                                    <span className="summary-sub">Lots</span>
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      disabled={editingSlice.status === 'CHASING'}
+                                      title={
+                                        editingSlice.status === 'CHASING'
+                                          ? 'Lots cannot be changed while Smart Chaser is active'
+                                          : undefined
+                                      }
+                                      className="basket-num-input num"
+                                      style={{ width: 64 }}
+                                      value={editingSlice.lots}
+                                      onChange={(e) =>
+                                        setEditingSlice((prev) =>
+                                          prev
+                                            ? {
+                                                ...prev,
+                                                lots: Math.max(1, Number(e.target.value) || 1),
+                                                error: null,
+                                              }
+                                            : null,
+                                        )
+                                      }
+                                    />
+                                  </label>
+
+                                  {editingSlice.status !== 'CHASING' && (
+                                    <label className="one-click-toggle">
+                                      <input
+                                        type="checkbox"
+                                        checked={editingSlice.useChaser}
+                                        onChange={(e) =>
+                                          setEditingSlice((prev) =>
+                                            prev ? { ...prev, useChaser: e.target.checked } : null,
+                                          )
+                                        }
+                                      />
+                                      <span>Use Chaser</span>
+                                    </label>
+                                  )}
+                                </div>
+
+                                <div className="wave-slice-editor-actions">
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-blue"
+                                    disabled={editingSlice.saving}
+                                    onClick={() => void handleSaveSliceEdit(false)}
+                                  >
+                                    {editingSlice.saving ? 'Saving...' : 'Save'}
+                                  </button>
+                                  {editingSlice.status === 'REJECTED' && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-orange"
+                                      disabled={editingSlice.saving}
+                                      onClick={() => void handleSaveSliceEdit(true)}
+                                    >
+                                      Save &amp; Retry
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    disabled={editingSlice.saving}
+                                    onClick={() => setEditingSlice(null)}
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+
+                                {editingSlice.error && (
+                                  <div className="wave-slice-editor-error" role="alert">
+                                    {editingSlice.error}
+                                  </div>
+                                )}
+                              </div>
                             )}
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ))}
                 </div>

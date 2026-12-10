@@ -61,13 +61,13 @@ public class EntryBucketOrchestrator {
 
     private static final class BucketRuntime {
         final String bucketId;
-        final boolean sequential;
-        final BucketBarrierMode barrierMode;
+        volatile boolean sequential;
+        volatile BucketBarrierMode barrierMode;
         final Instant createdAt;
         final List<ExecutionWaveSnapshot> waves;
         final Set<String> chaseRequestedIds = ConcurrentHashMap.newKeySet();
-        final BucketPriceTrigger priceTrigger;
-        final String triggerJson;
+        volatile BucketPriceTrigger priceTrigger;
+        volatile String triggerJson;
         volatile BucketStatus status;
         volatile String summary;
         volatile boolean legInAlert;
@@ -315,16 +315,11 @@ public class EntryBucketOrchestrator {
         BrokerAdapter broker = brokerRouter.activeAdapter();
         WavePlanner.PlannedBucket planned = wavePlanner.plan(bucketId, request, broker);
 
-        if (trigger != null) {
-            Set<Long> chaserTokens = new LinkedHashSet<>();
-            for (WavePlanner.PlannedLeg leg : planned.legs()) {
-                if (leg.request().useChaser()) {
-                    chaserTokens.add(leg.instrument().token());
-                }
-            }
-            if (!chaserTokens.isEmpty()) {
-                broker.subscribeDepth(chaserTokens);
-            }
+        Set<Long> allTokens = planned.legs().stream()
+                .map(leg -> leg.instrument().token())
+                .collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+        if (!allTokens.isEmpty()) {
+            broker.subscribeDepth(allTokens);
         }
 
         Instant now = clock.instant();
@@ -444,6 +439,310 @@ public class EntryBucketOrchestrator {
         EntryBucketSnapshot snap = publish(runtime);
         Thread.ofVirtual().name("bucket-" + bucketId).start(() -> executeBucketSync(bucketId));
         return snap;
+    }
+
+    public EntryBucketSnapshot updateWaitingBucket(String bucketId, CreateBucketRequest request) {
+        return updateWaitingBucket(bucketId, request, true);
+    }
+
+    public EntryBucketSnapshot updateWaitingBucket(String bucketId, CreateBucketRequest request, boolean async) {
+        BucketRuntime runtime = buckets.get(bucketId);
+        if (runtime == null) {
+            throw new IllegalArgumentException("Unknown bucket: " + bucketId);
+        }
+        if (request == null) {
+            throw new IllegalArgumentException("Bucket update request is required");
+        }
+        BucketBarrierMode barrierMode = request.barrierMode() != null
+                ? request.barrierMode()
+                : BucketBarrierMode.BUCKET_BARRIER;
+        BucketPriceTrigger trigger = request.priceTrigger() != null
+                ? validateAndNormalizeTrigger(request.priceTrigger())
+                : null;
+        String triggerJson = trigger != null ? objectMapper.writeValueAsString(trigger) : null;
+
+        BrokerAdapter broker = brokerRouter.activeAdapter();
+        WavePlanner.PlannedBucket planned = wavePlanner.plan(bucketId, request, broker);
+        Instant now = clock.instant();
+
+        synchronized (runtime) {
+            if (runtime.status != BucketStatus.WAITING_TRIGGER || runtime.cancelRequested) {
+                throw new IllegalStateException(
+                        "Bucket " + bucketId + " is " + runtime.status
+                                + "; full edit is only allowed while WAITING_TRIGGER. Modify individual legs instead.");
+            }
+            runtime.sequential = request.sequential();
+            runtime.barrierMode = barrierMode;
+            runtime.priceTrigger = trigger;
+            runtime.triggerJson = triggerJson;
+            runtime.waves.clear();
+            runtime.waves.addAll(planned.waves());
+            runtime.conditionMet = false;
+            runtime.conditionMetSince = null;
+            runtime.sustainedMs = 0L;
+            runtime.lastPublishedSustainedSec = -1L;
+            runtime.triggered = false;
+            runtime.triggeredAt = null;
+            if (trigger != null) {
+                runtime.status = BucketStatus.WAITING_TRIGGER;
+                runtime.summary = "Waiting for " + trigger.describe() + " (" + planned.summary() + ")";
+                runtime.triggerStatusNote = "Updated — watching " + trigger.underlying();
+            } else {
+                runtime.status = BucketStatus.RUNNING;
+                runtime.summary = planned.summary();
+                runtime.triggerStatusNote = null;
+            }
+            runtime.updatedAt = now;
+        }
+
+        Set<Long> allTokens = planned.legs().stream()
+                .map(leg -> leg.instrument().token())
+                .collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+        if (!allTokens.isEmpty()) {
+            broker.subscribeDepth(allTokens);
+        }
+
+        repository.updateBucketDefinition(
+                bucketId,
+                runtime.sequential,
+                runtime.barrierMode.name(),
+                runtime.status.name(),
+                runtime.summary,
+                now,
+                triggerJson
+        );
+        repository.deleteLegsAndWaves(bucketId);
+        for (WavePlanner.PlannedLeg leg : planned.legs()) {
+            repository.saveLeg(
+                    leg.legId(),
+                    bucketId,
+                    leg.instrument().tradingSymbol(),
+                    leg.instrument().exchange().name(),
+                    leg.request().product().name(),
+                    leg.request().side().name(),
+                    leg.instrument().optionType().name(),
+                    leg.request().lots(),
+                    leg.instrument().lotSize(),
+                    leg.roundedLimitPrice(),
+                    leg.request().useChaser()
+            );
+        }
+        for (ExecutionWaveSnapshot wave : planned.waves()) {
+            persistWave(bucketId, wave);
+        }
+
+        auditService.log(
+                AuditSeverity.INFO,
+                "BUCKET_MODIFY",
+                "Updated Entry Bucket " + bucketId + ": " + runtime.summary
+        );
+        EntryBucketSnapshot snap = publish(runtime);
+        if (trigger != null) {
+            evaluateRuntimeTrigger(runtime, now, async);
+            return runtime.toSnapshot();
+        }
+        if (async) {
+            Thread.ofVirtual().name("bucket-" + bucketId).start(() -> executeBucketSync(bucketId));
+            return snap;
+        }
+        return executeBucketSync(bucketId);
+    }
+
+    public EntryBucketSnapshot modifyWaveLeg(String bucketId, String waveLegId, ModifyBucketLegRequest request) {
+        BucketRuntime runtime = buckets.get(bucketId);
+        if (runtime == null) {
+            throw new IllegalArgumentException("Unknown bucket: " + bucketId);
+        }
+        if (request == null) {
+            throw new IllegalArgumentException("Modify leg request is required");
+        }
+
+        BrokerAdapter broker = brokerRouter.activeAdapter();
+        int targetWaveIdx = -1;
+        WaveLegSlice targetSlice = null;
+
+        synchronized (runtime) {
+            if (runtime.status == BucketStatus.COMPLETED || runtime.status == BucketStatus.CANCELLED) {
+                throw new IllegalStateException("Cannot modify leg on " + runtime.status + " bucket " + bucketId);
+            }
+            for (int w = 0; w < runtime.waves.size(); w++) {
+                for (WaveLegSlice s : runtime.waves.get(w).legs()) {
+                    if (s.waveLegId().equals(waveLegId)) {
+                        targetWaveIdx = w;
+                        targetSlice = s;
+                        break;
+                    }
+                }
+                if (targetSlice != null) {
+                    break;
+                }
+            }
+            if (targetSlice == null) {
+                throw new IllegalArgumentException("Unknown wave leg " + waveLegId + " in bucket " + bucketId);
+            }
+            if (targetSlice.status() == WaveLegStatus.FILLED || targetSlice.status() == WaveLegStatus.CANCELLED) {
+                throw new IllegalStateException("Cannot modify leg in status " + targetSlice.status());
+            }
+        }
+
+        Instrument inst = broker.findInstrument(targetSlice.tradingSymbol()).orElse(null);
+        BigDecimal tickSize = inst != null && inst.tickSize() != null
+                ? inst.tickSize()
+                : TradeGridConstants.TICK_SIZE;
+        int lotSize = inst != null ? Math.max(1, inst.lotSize()) : Math.max(1, targetSlice.quantity() / Math.max(1, targetSlice.lots()));
+        int freezeQty = inst != null && inst.freezeQty() > 0
+                ? inst.freezeQty()
+                : TradeGridConstants.freezeLimitFor(targetSlice.tradingSymbol());
+        int maxOrderQty = TradeGridConstants.maxOrderQty(lotSize, freezeQty);
+
+        BigDecimal targetPrice = targetSlice.limitPrice();
+        if (request.limitPrice() != null) {
+            if (request.limitPrice().compareTo(BigDecimal.ZERO) <= 0) {
+                throw new IllegalArgumentException("limitPrice must be > 0");
+            }
+            targetPrice = roundToTick(request.limitPrice(), tickSize);
+            if (inst != null && inst.lowerCircuit() != null && inst.lowerCircuit().compareTo(BigDecimal.ZERO) > 0
+                    && targetPrice.compareTo(inst.lowerCircuit()) < 0) {
+                targetPrice = roundToTick(inst.lowerCircuit(), tickSize);
+            }
+            if (inst != null && inst.upperCircuit() != null && inst.upperCircuit().compareTo(BigDecimal.ZERO) > 0
+                    && targetPrice.compareTo(inst.upperCircuit()) > 0) {
+                targetPrice = roundToTick(inst.upperCircuit(), tickSize);
+            }
+        }
+
+        int targetLots = targetSlice.lots();
+        int targetQty = targetSlice.quantity();
+        if (request.lots() != null) {
+            if (request.lots() < 1) {
+                throw new IllegalArgumentException("lots must be >= 1");
+            }
+            targetLots = request.lots();
+            targetQty = targetLots * lotSize;
+            if (targetQty <= targetSlice.filledQty()) {
+                throw new IllegalArgumentException(
+                        "New quantity (" + targetQty + ") must exceed filled quantity (" + targetSlice.filledQty() + ")");
+            }
+            if (targetQty > maxOrderQty) {
+                throw new IllegalArgumentException(
+                        "Quantity " + targetQty + " exceeds freeze limit (" + maxOrderQty + " / " + (maxOrderQty / lotSize) + "L)");
+            }
+        }
+
+        boolean targetUseChaser = request.useChaser() != null ? request.useChaser() : targetSlice.useChaser();
+
+        switch (targetSlice.status()) {
+            case PENDING, REJECTED -> {
+                String msg = "Modified: " + targetLots + "L @ ₹" + targetPrice
+                        + (targetUseChaser ? " (Chaser)" : "");
+                synchronized (runtime) {
+                    WaveLegSlice latest = currentSliceLocked(runtime, targetWaveIdx, targetSlice);
+                    updateSliceLocked(runtime, targetWaveIdx, latest.withModifiedOrder(
+                            targetLots, targetQty, targetPrice, targetUseChaser, msg));
+                    runtime.updatedAt = clock.instant();
+                }
+                if (targetUseChaser && inst != null) {
+                    broker.subscribeDepth(Set.of(inst.token()));
+                }
+            }
+            case SUBMITTED -> {
+                String sliceOrderId = targetSlice.orderId();
+                if (sliceOrderId != null && !sliceOrderId.isBlank()) {
+                    BrokerOrder existing = broker.fetchOrder(sliceOrderId)
+                            .orElseThrow(() -> new IllegalStateException("Order " + sliceOrderId + " not found"));
+                    if (existing.status() != OrderStatus.OPEN) {
+                        throw new IllegalStateException("Order " + sliceOrderId + " is not OPEN (status=" + existing.status() + ")");
+                    }
+                    int priorFilled = Math.max(0, targetSlice.filledQty() - existing.filledQty());
+                    int brokerNewQty = targetQty - priorFilled;
+                    if (brokerNewQty <= existing.filledQty()) {
+                        throw new IllegalArgumentException(
+                                "New quantity (" + brokerNewQty + ") must exceed filled quantity (" + existing.filledQty() + ")");
+                    }
+                    rateLimiter.acquire();
+                    broker.modifyOrder(sliceOrderId, targetPrice, brokerNewQty);
+                }
+                synchronized (runtime) {
+                    WaveLegSlice latest = currentSliceLocked(runtime, targetWaveIdx, targetSlice);
+                    updateSliceLocked(runtime, targetWaveIdx, latest.withModifiedOrder(
+                            targetLots, targetQty, targetPrice, targetUseChaser,
+                            "Modified Limit ₹" + targetPrice + " (" + targetLots + "L)"
+                    ));
+                    if (targetUseChaser) {
+                        runtime.chaseRequestedIds.add(latest.waveLegId());
+                    }
+                    runtime.updatedAt = clock.instant();
+                }
+            }
+            case CHASING -> {
+                if (request.lots() != null && request.lots() != targetSlice.lots()) {
+                    throw new IllegalArgumentException("Lots cannot be modified while Smart Chaser is active; adjust limit price only.");
+                }
+                if (targetSlice.orderId() != null && !targetSlice.orderId().isBlank() && request.limitPrice() != null) {
+                    Optional<BrokerOrder> existingOpt = broker.fetchOrder(targetSlice.orderId());
+                    if (existingOpt.isPresent() && existingOpt.get().status() == OrderStatus.OPEN) {
+                        rateLimiter.acquire();
+                        broker.modifyOrder(targetSlice.orderId(), targetPrice, existingOpt.get().quantity());
+                        chaserService.notifyManualModify(targetSlice.orderId(), targetPrice);
+                    }
+                }
+                synchronized (runtime) {
+                    WaveLegSlice latest = currentSliceLocked(runtime, targetWaveIdx, targetSlice);
+                    updateSliceLocked(runtime, targetWaveIdx, latest.withModifiedOrder(
+                            latest.lots(), latest.quantity(), targetPrice, latest.useChaser(),
+                            "Modified Limit ₹" + targetPrice
+                    ));
+                    runtime.updatedAt = clock.instant();
+                }
+            }
+            default -> throw new IllegalStateException("Cannot modify leg in status " + targetSlice.status());
+        }
+
+        auditService.log(
+                AuditSeverity.INFO,
+                "BUCKET_MODIFY",
+                "Modified " + targetSlice.tradingSymbol() + " (" + waveLegId + ") in " + bucketId
+                        + " to " + targetLots + "L @ ₹" + targetPrice
+        );
+        return publish(runtime);
+    }
+
+    public void notifyOrderModified(String orderId, BigDecimal newPrice, int newBrokerQty) {
+        if (orderId == null || orderId.isBlank()) {
+            return;
+        }
+        BrokerAdapter broker = brokerRouter.activeAdapter();
+        for (BucketRuntime runtime : List.copyOf(buckets.values())) {
+            boolean matched = false;
+            synchronized (runtime) {
+                for (int w = 0; w < runtime.waves.size(); w++) {
+                    ExecutionWaveSnapshot wave = runtime.waves.get(w);
+                    for (WaveLegSlice slice : wave.legs()) {
+                        if (orderId.equals(slice.orderId())
+                                && (slice.status() == WaveLegStatus.SUBMITTED || slice.status() == WaveLegStatus.CHASING)) {
+                            int unitQty = Math.max(1, slice.quantity() / Math.max(1, slice.lots()));
+                            Instrument inst = broker.findInstrument(slice.tradingSymbol()).orElse(null);
+                            int lotSize = inst != null ? Math.max(1, inst.lotSize()) : unitQty;
+                            int brokerFilled = broker.fetchOrder(orderId).map(BrokerOrder::filledQty).orElse(0);
+                            int priorFilled = Math.max(0, slice.filledQty() - brokerFilled);
+                            int totalQty = priorFilled + newBrokerQty;
+                            int newLots = Math.max(1, totalQty / lotSize);
+                            BigDecimal effectivePrice = newPrice != null ? newPrice : slice.limitPrice();
+                            updateSliceLocked(runtime, w, slice.withModifiedOrder(
+                                    newLots, totalQty, effectivePrice, slice.useChaser(),
+                                    "Modified Limit ₹" + effectivePrice + " (" + newLots + "L)"
+                            ));
+                            runtime.updatedAt = clock.instant();
+                            matched = true;
+                        }
+                    }
+                }
+            }
+            if (matched) {
+                publish(runtime);
+                return;
+            }
+        }
     }
 
     private void evaluateRuntimeTrigger(BucketRuntime runtime, Instant now, boolean async) {
@@ -895,9 +1194,15 @@ public class EntryBucketOrchestrator {
             return false;
         }
 
-        List<WaveLegSlice> sells = groupLegs.stream()
-                .filter(l -> l.side() == OrderSide.SELL && l.status() != WaveLegStatus.FILLED)
-                .toList();
+        OptionType groupType = groupLegs.get(0).optionType();
+        List<WaveLegSlice> sells;
+        synchronized (runtime) {
+            sells = runtime.waves.get(waveIdx).legs().stream()
+                    .filter(l -> l.optionType() == groupType
+                            && l.side() == OrderSide.SELL
+                            && l.status() != WaveLegStatus.FILLED)
+                    .toList();
+        }
         if (!sells.isEmpty()) {
             synchronized (runtime) {
                 ExecutionWaveSnapshot current = runtime.waves.get(waveIdx);
@@ -945,104 +1250,111 @@ public class EntryBucketOrchestrator {
         Instrument inst = broker.findInstrument(initialSlice.tradingSymbol())
                 .orElseThrow(() -> new IllegalStateException("Instrument missing: " + initialSlice.tradingSymbol()));
 
-        if (initialSlice.useChaser() || runtime.isChaseRequested(initialSlice)) {
-            return runChaserForSlice(runtime, waveIdx, initialSlice, inst, initialSlice.quantity(), 0, broker);
+        WaveLegSlice cur = currentSlice(runtime, waveIdx, initialSlice);
+        if (cur.useChaser() || runtime.isChaseRequested(cur)) {
+            return runChaserForSlice(runtime, waveIdx, cur, inst, cur.quantity(), 0, broker);
         }
 
-        int maxAttempts = initialSlice.side() == OrderSide.SELL ? MAX_SELL_RETRY_ATTEMPTS : 1;
-        int priorFilled = initialSlice.filledQty();
+        int maxAttempts = cur.side() == OrderSide.SELL ? MAX_SELL_RETRY_ATTEMPTS : 1;
+        int priorFilled = cur.filledQty();
 
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            cur = currentSlice(runtime, waveIdx, cur);
+            if (cur.useChaser() || runtime.isChaseRequested(cur)) {
+                return runChaserForSlice(runtime, waveIdx, cur, inst, cur.quantity() - priorFilled, priorFilled, broker);
+            }
             if (runtime.cancelRequested) {
-                updateSlice(runtime, waveIdx, initialSlice.withUpdated(
-                        priorFilled, initialSlice.orderId(), null, WaveLegStatus.CANCELLED, attempt - 1, "Cancelled"
+                updateSlice(runtime, waveIdx, cur.withUpdated(
+                        priorFilled, cur.orderId(), null, WaveLegStatus.CANCELLED, attempt - 1, "Cancelled"
                 ));
                 return false;
             }
 
-            int remainingQty = initialSlice.quantity() - priorFilled;
+            int remainingQty = cur.quantity() - priorFilled;
             if (remainingQty <= 0) {
-                updateSlice(runtime, waveIdx, initialSlice.withUpdated(
-                        initialSlice.quantity(), initialSlice.orderId(), null, WaveLegStatus.FILLED, attempt - 1, "Filled"
+                updateSlice(runtime, waveIdx, cur.withUpdated(
+                        cur.quantity(), cur.orderId(), null, WaveLegStatus.FILLED, attempt - 1, "Filled"
                 ));
                 return true;
             }
 
+            BigDecimal submitPrice = cur.limitPrice();
             String orderId;
             try {
                 rateLimiter.acquire();
                 orderId = broker.placeOrder(new OrderRequest(
-                        initialSlice.tradingSymbol(),
+                        cur.tradingSymbol(),
                         inst.exchange(),
-                        initialSlice.product(),
-                        initialSlice.side(),
+                        cur.product(),
+                        cur.side(),
                         OrderType.LIMIT,
-                        initialSlice.limitPrice(),
+                        submitPrice,
                         remainingQty,
                         runtime.bucketId
                 ));
             } catch (RuntimeException ex) {
-                if (initialSlice.side() == OrderSide.SELL
+                if (cur.side() == OrderSide.SELL
                         && attempt < maxAttempts
                         && isRetryableMarginError(ex.getMessage())) {
-                    logSellRetry(runtime, waveIdx, initialSlice, priorFilled, attempt, ex.getMessage());
+                    logSellRetry(runtime, waveIdx, cur, priorFilled, attempt, ex.getMessage());
                     sleepQuietly(sellRetryBackoffMs);
                     continue;
                 }
-                haltNeedsAttention(runtime, waveIdx, initialSlice.withUpdated(
+                haltNeedsAttention(runtime, waveIdx, cur.withUpdated(
                         priorFilled, null, null, WaveLegStatus.REJECTED, attempt,
                         "Rejected: " + ex.getMessage()
                 ));
                 return false;
             }
 
-            updateSlice(runtime, waveIdx, initialSlice.withUpdated(
+            updateSlice(runtime, waveIdx, cur.withUpdated(
                     priorFilled, orderId, null, WaveLegStatus.SUBMITTED, attempt - 1,
-                    "Limit ₹" + initialSlice.limitPrice() + " (Attempt " + attempt + ")"
+                    "Limit ₹" + submitPrice + " (Attempt " + attempt + ")"
             ));
 
             boolean retrySell = false;
             while (true) {
+                cur = currentSlice(runtime, waveIdx, cur);
                 if (runtime.cancelRequested) {
                     int totalFilled = cancelAndReconcile(broker, orderId, priorFilled);
-                    updateSlice(runtime, waveIdx, initialSlice.withUpdated(
+                    updateSlice(runtime, waveIdx, cur.withUpdated(
                             totalFilled, orderId, null, WaveLegStatus.CANCELLED, attempt - 1, "Cancelled by user"
                     ));
                     return false;
                 }
 
-                if (runtime.isChaseRequested(initialSlice)) {
+                if (runtime.isChaseRequested(cur)) {
                     Optional<BrokerOrder> curOpt = broker.fetchOrder(orderId);
                     if (curOpt.isPresent()) {
-                        BrokerOrder cur = curOpt.get();
-                        int curFilled = priorFilled + cur.filledQty();
-                        if (cur.status() == OrderStatus.COMPLETE || curFilled >= initialSlice.quantity()) {
-                            updateSlice(runtime, waveIdx, initialSlice.withUpdated(
-                                    initialSlice.quantity(), orderId, null, WaveLegStatus.FILLED, attempt - 1, "Filled before chase"
+                        BrokerOrder ord = curOpt.get();
+                        int curFilled = priorFilled + ord.filledQty();
+                        if (ord.status() == OrderStatus.COMPLETE || curFilled >= cur.quantity()) {
+                            updateSlice(runtime, waveIdx, cur.withUpdated(
+                                    cur.quantity(), orderId, null, WaveLegStatus.FILLED, attempt - 1, "Filled before chase"
                             ));
                             return true;
                         }
-                        if (cur.status() == OrderStatus.OPEN) {
+                        if (ord.status() == OrderStatus.OPEN) {
                             return runChaserForExistingOrder(
-                                    runtime, waveIdx, initialSlice, inst, orderId,
-                                    cur.price(), cur.filledQty(), priorFilled, broker
+                                    runtime, waveIdx, cur, inst, orderId,
+                                    ord.price(), ord.filledQty(), priorFilled, broker
                             );
                         }
-                        if (cur.status() == OrderStatus.CANCELLED) {
-                            updateSlice(runtime, waveIdx, initialSlice.withUpdated(
+                        if (ord.status() == OrderStatus.CANCELLED) {
+                            updateSlice(runtime, waveIdx, cur.withUpdated(
                                     curFilled, orderId, null, WaveLegStatus.CANCELLED, attempt - 1, "Order cancelled before chase"
                             ));
                             return false;
                         }
-                        haltNeedsAttention(runtime, waveIdx, initialSlice.withUpdated(
+                        haltNeedsAttention(runtime, waveIdx, cur.withUpdated(
                                 curFilled, orderId, null, WaveLegStatus.REJECTED, attempt,
-                                "Rejected before chase: " + cur.statusMessage()
+                                "Rejected before chase: " + ord.statusMessage()
                         ));
                         return false;
                     }
                     return runChaserForExistingOrder(
-                            runtime, waveIdx, initialSlice, inst, orderId,
-                            initialSlice.limitPrice(), 0, priorFilled, broker
+                            runtime, waveIdx, cur, inst, orderId,
+                            cur.limitPrice(), 0, priorFilled, broker
                     );
                 }
 
@@ -1050,27 +1362,27 @@ public class EntryBucketOrchestrator {
                 if (orderOpt.isPresent()) {
                     BrokerOrder ord = orderOpt.get();
                     int totalFilled = priorFilled + ord.filledQty();
-                    if (ord.status() == OrderStatus.COMPLETE || totalFilled >= initialSlice.quantity()) {
-                        updateSlice(runtime, waveIdx, initialSlice.withUpdated(
-                                initialSlice.quantity(), orderId, null, WaveLegStatus.FILLED, attempt - 1,
-                                "Filled " + initialSlice.quantity() + " @ ₹" + initialSlice.limitPrice()
+                    if (ord.status() == OrderStatus.COMPLETE || totalFilled >= cur.quantity()) {
+                        updateSlice(runtime, waveIdx, cur.withUpdated(
+                                cur.quantity(), orderId, null, WaveLegStatus.FILLED, attempt - 1,
+                                "Filled " + cur.quantity() + " @ ₹" + cur.limitPrice()
                         ));
                         auditService.log(AuditSeverity.INFO, "BUCKET",
-                                runtime.bucketId + " W" + (waveIdx + 1) + " " + initialSlice.side() + " "
-                                        + initialSlice.lots() + "L " + initialSlice.tradingSymbol() + " FILLED");
+                                runtime.bucketId + " W" + (waveIdx + 1) + " " + cur.side() + " "
+                                        + cur.lots() + "L " + cur.tradingSymbol() + " FILLED");
                         return true;
                     }
 
                     if (ord.status() == OrderStatus.REJECTED) {
-                        if (initialSlice.side() == OrderSide.SELL
+                        if (cur.side() == OrderSide.SELL
                                 && attempt < maxAttempts
                                 && isRetryableMarginError(ord.statusMessage())) {
-                            logSellRetry(runtime, waveIdx, initialSlice, priorFilled, attempt, ord.statusMessage());
+                            logSellRetry(runtime, waveIdx, cur, priorFilled, attempt, ord.statusMessage());
                             sleepQuietly(sellRetryBackoffMs);
                             retrySell = true;
                             break;
                         }
-                        haltNeedsAttention(runtime, waveIdx, initialSlice.withUpdated(
+                        haltNeedsAttention(runtime, waveIdx, cur.withUpdated(
                                 priorFilled, orderId, null, WaveLegStatus.REJECTED, attempt,
                                 "Sell rejected: " + ord.statusMessage()
                         ));
@@ -1078,25 +1390,25 @@ public class EntryBucketOrchestrator {
                     }
 
                     if (ord.status() == OrderStatus.CANCELLED) {
-                        updateSlice(runtime, waveIdx, initialSlice.withUpdated(
+                        updateSlice(runtime, waveIdx, cur.withUpdated(
                                 totalFilled, orderId, null, WaveLegStatus.CANCELLED, attempt - 1, "Order cancelled"
                         ));
                         return false;
                     }
 
                     if (ord.filledQty() > 0) {
-                        updateSlice(runtime, waveIdx, initialSlice.withUpdated(
+                        updateSlice(runtime, waveIdx, cur.withUpdated(
                                 totalFilled, orderId, null, WaveLegStatus.SUBMITTED, attempt - 1,
-                                "Partial " + totalFilled + "/" + initialSlice.quantity()
+                                "Partial " + totalFilled + "/" + cur.quantity()
                         ));
                     }
                 }
 
-                if (initialSlice.side() == OrderSide.SELL && !runtime.legInAlert) {
+                if (cur.side() == OrderSide.SELL && !runtime.legInAlert) {
                     synchronized (runtime) {
                         if (!runtime.legInAlert) {
                             runtime.legInAlert = true;
-                            runtime.summary = "Leg-In Alert: Buy filled, Sell " + initialSlice.tradingSymbol() + " resting at ₹" + initialSlice.limitPrice();
+                            runtime.summary = "Leg-In Alert: Buy filled, Sell " + cur.tradingSymbol() + " resting at ₹" + cur.limitPrice();
                             publish(runtime);
                         }
                     }
@@ -1329,6 +1641,31 @@ public class EntryBucketOrchestrator {
             persistWave(runtime.bucketId, updated);
         }
         publish(runtime);
+    }
+
+    private WaveLegSlice currentSlice(BucketRuntime runtime, int waveIdx, WaveLegSlice fallback) {
+        synchronized (runtime) {
+            return currentSliceLocked(runtime, waveIdx, fallback);
+        }
+    }
+
+    private WaveLegSlice currentSliceLocked(BucketRuntime runtime, int waveIdx, WaveLegSlice fallback) {
+        if (waveIdx < 0 || waveIdx >= runtime.waves.size()) {
+            return fallback;
+        }
+        for (WaveLegSlice s : runtime.waves.get(waveIdx).legs()) {
+            if (s.waveLegId().equals(fallback.waveLegId())) {
+                return s;
+            }
+        }
+        return fallback;
+    }
+
+    private static BigDecimal roundToTick(BigDecimal price, BigDecimal tickSize) {
+        BigDecimal tick = (tickSize != null && tickSize.compareTo(BigDecimal.ZERO) > 0)
+                ? tickSize
+                : TradeGridConstants.TICK_SIZE;
+        return price.divide(tick, 0, RoundingMode.HALF_UP).multiply(tick);
     }
 
     private void updateSlice(BucketRuntime runtime, int waveIdx, WaveLegSlice updatedSlice) {
