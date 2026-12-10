@@ -59,6 +59,15 @@ export function TopBar({
   const kiteConnected = mtm?.kiteConnected ?? false;
   const isMarketClosedLiveFeed = feedSource === 'LIVE_FEED' && !marketOpen;
   const canSwitchToLive = feedSource === 'LIVE_FEED' && kiteConnected;
+  const staleSymbols = mtm?.feedHealth
+    ? Array.from(new Set([...mtm.feedHealth.staleSymbols, ...mtm.feedHealth.indeterminateAskSymbols]))
+    : [];
+  const feedStatusTitle =
+    !isMarketClosedLiveFeed && !feedHealthy
+      ? `Feed Stale — Auto-Exit Paused: ${
+          staleSymbols.length > 0 ? staleSymbols.join(', ') : 'Waiting for live market depth.'
+        }`
+      : undefined;
 
   const handleExitClick = () => {
     if (oneClickExit) {
@@ -154,7 +163,7 @@ export function TopBar({
             </button>
           </div>
 
-          <span className="kite-status-text">
+          <span className="kite-status-text" title={feedStatusTitle}>
             <span
               className={`status-dot ${
                 isMarketClosedLiveFeed ? 'closed' : feedHealthy && wsConnected ? '' : 'stale'

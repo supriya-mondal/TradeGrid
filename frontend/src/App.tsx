@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChaserSettingsDrawer } from './components/ChaserSettingsDrawer';
 import { EntryBucketPanel } from './components/EntryBucketPanel';
-import { FeedStaleBanner } from './components/FeedStaleBanner';
 import { IndexTickerStrip } from './components/IndexTickerStrip';
 import { KiteAuthModal } from './components/KiteAuthModal';
 import { KpiStrip } from './components/KpiStrip';
@@ -532,10 +531,6 @@ export default function App() {
 
         {mtm?.sessionStatus === 'RECOVERY_PAUSED' && (
           <RecoveryBanner onResume={handleResumeSession} />
-        )}
-
-        {mtm && !(mtm.feedSource === 'LIVE_FEED' && !mtm.marketOpen) && (
-          <FeedStaleBanner feedHealth={mtm.feedHealth} />
         )}
 
         <SafeExitProgressBanner
