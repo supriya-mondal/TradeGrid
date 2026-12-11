@@ -1,9 +1,13 @@
 package com.tradegrid.broker.kite;
 
+import com.neovisionaries.ws.client.OpeningHandshakeException;
+import com.neovisionaries.ws.client.StatusLine;
+import com.tradegrid.audit.AuditService;
 import com.tradegrid.broker.BrokerAdapter;
 import com.tradegrid.broker.DefaultInstrumentCatalog;
 import com.tradegrid.config.TradeGridConstants;
 import com.tradegrid.config.TradeGridProperties;
+import com.tradegrid.domain.AuditSeverity;
 import com.tradegrid.domain.BrokerOrder;
 import com.tradegrid.domain.BrokerPosition;
 import com.tradegrid.domain.DepthLevel;
@@ -22,6 +26,7 @@ import com.tradegrid.mtm.IndexQuote;
 import com.tradegrid.persistence.KiteSessionRepository;
 import com.zerodhatech.kiteconnect.KiteConnect;
 import com.zerodhatech.kiteconnect.kitehttp.exceptions.KiteException;
+import com.zerodhatech.kiteconnect.kitehttp.exceptions.TokenException;
 import com.zerodhatech.kiteconnect.utils.Constants;
 import com.zerodhatech.models.Depth;
 import com.zerodhatech.models.LTPQuote;
@@ -38,6 +43,8 @@ import com.zerodhatech.ticker.KiteTicker;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -61,6 +68,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 @Component
@@ -75,6 +83,7 @@ public class KiteBrokerAdapter implements BrokerAdapter {
     private final KiteSessionRepository sessionRepository;
     private final TokenEncryptor tokenEncryptor;
     private final Clock clock;
+    private final AuditService auditService;
 
     private final List<Consumer<OrderBookSnapshot>> depthListeners = new CopyOnWriteArrayList<>();
     private final List<Runnable> orderUpdateListeners = new CopyOnWriteArrayList<>();
@@ -106,12 +115,26 @@ public class KiteBrokerAdapter implements BrokerAdapter {
             TokenEncryptor tokenEncryptor,
             Clock clock
     ) {
+        this(catalog, scopeFilter, properties, sessionRepository, tokenEncryptor, clock, null);
+    }
+
+    @Autowired
+    public KiteBrokerAdapter(
+            DefaultInstrumentCatalog catalog,
+            ScopeFilter scopeFilter,
+            TradeGridProperties properties,
+            KiteSessionRepository sessionRepository,
+            TokenEncryptor tokenEncryptor,
+            Clock clock,
+            AuditService auditService
+    ) {
         this.catalog = catalog;
         this.scopeFilter = scopeFilter;
         this.properties = properties;
         this.sessionRepository = sessionRepository;
         this.tokenEncryptor = tokenEncryptor;
         this.clock = clock;
+        this.auditService = auditService;
         catalog.all().forEach(inst -> tokenToSymbol.put(inst.token(), inst.tradingSymbol()));
     }
 
@@ -163,12 +186,11 @@ public class KiteBrokerAdapter implements BrokerAdapter {
             );
 
             loadIndexOptionInstruments(client);
-            connectTicker(client);
-
             this.kiteConnect = client;
             this.userId = resolvedUserId;
             this.expiresAt = sessionExpiry;
             this.connected = true;
+            connectTicker(client);
             return resolvedUserId;
         } catch (KiteException e) {
             this.connected = false;
@@ -211,12 +233,11 @@ public class KiteBrokerAdapter implements BrokerAdapter {
             // Validate token against Kite profile API
             client.getProfile();
             loadIndexOptionInstruments(client);
-            connectTicker(client);
-
             this.kiteConnect = client;
             this.userId = row.userId();
             this.expiresAt = row.expiresAt();
             this.connected = true;
+            connectTicker(client);
             log.info("Restored encrypted Kite session for user {} (expires {})", row.userId(), row.expiresAt());
             return true;
         } catch (Exception | KiteException e) {
@@ -758,13 +779,57 @@ public class KiteBrokerAdapter implements BrokerAdapter {
     }
 
     private void configureSessionExpiryHook(KiteConnect client) {
-        client.setSessionExpiryHook(() -> {
-            log.warn("Kite Connect session expired; clearing persisted session");
+        client.setSessionExpiryHook(() -> handleSessionExpired(
+                client,
+                "Kite Connect session expired; disconnected live ticker and cleared persisted session"
+        ));
+    }
+
+    @Scheduled(fixedDelayString = "${tradegrid.kite.session-expiry-check-ms:60000}")
+    public void disconnectExpiredSessionIfNeeded() {
+        try {
+            Instant expiry = this.expiresAt;
+            if (expiry != null && !clock.instant().isBefore(expiry) && (this.connected || this.kiteTicker != null)) {
+                handleSessionExpired(
+                        this.kiteConnect,
+                        "Kite Connect daily session expired at " + expiry + "; disconnected live ticker cleanly"
+                );
+            }
+        } catch (RuntimeException e) {
+            log.debug("Error during Kite session expiry check: {}", e.getMessage());
+        }
+    }
+
+    synchronized void handleSessionExpired(KiteConnect expectedClient, String reason) {
+        if (expectedClient != null && this.kiteConnect != null && this.kiteConnect != expectedClient) {
+            return;
+        }
+        disconnectTicker();
+        try {
             sessionRepository.deleteAll();
-            this.connected = false;
-            this.lastFetchedPositions = List.of();
-            this.lastFetchedOpenOrders = List.of();
-        });
+        } catch (RuntimeException e) {
+            log.debug("Failed to clear persisted Kite session on expiry: {}", e.getMessage());
+        }
+        this.connected = false;
+        this.kiteConnect = null;
+        this.userId = null;
+        this.expiresAt = null;
+        this.lastFetchedPositions = List.of();
+        this.lastFetchedOpenOrders = List.of();
+        this.realtimeOrderCache.clear();
+        log.warn(reason);
+        logAudit(AuditSeverity.WARN, "BROKER_AUTH", reason);
+    }
+
+    private void logAudit(AuditSeverity severity, String category, String message) {
+        if (auditService == null) {
+            return;
+        }
+        try {
+            auditService.log(severity, category, message);
+        } catch (RuntimeException e) {
+            log.debug("Failed to write Kite audit event: {}", e.getMessage());
+        }
     }
 
     private String resolveProfileUserId(KiteConnect client) throws IOException, KiteException {
@@ -825,6 +890,13 @@ public class KiteBrokerAdapter implements BrokerAdapter {
 
     private void connectTicker(KiteConnect client) {
         disconnectTicker();
+        if (client == null
+                || client.getAccessToken() == null || client.getAccessToken().isBlank()
+                || client.getApiKey() == null || client.getApiKey().isBlank()) {
+            log.warn("Skipping KiteTicker connect: missing API key or access token");
+            return;
+        }
+
         KiteTicker ticker = new KiteTicker(client.getAccessToken(), client.getApiKey());
         ticker.setTryReconnection(true);
         try {
@@ -833,6 +905,8 @@ public class KiteBrokerAdapter implements BrokerAdapter {
         } catch (KiteException e) {
             log.warn("Failed to configure KiteTicker reconnection settings: {}", e.message);
         }
+
+        AtomicBoolean authFailureHandled = new AtomicBoolean(false);
 
         ticker.setOnConnectedListener(() -> {
             log.info("KiteTicker connected");
@@ -848,17 +922,21 @@ public class KiteBrokerAdapter implements BrokerAdapter {
         ticker.setOnErrorListener(new com.zerodhatech.ticker.OnError() {
             @Override
             public void onError(Exception exception) {
-                log.warn("KiteTicker exception: {}", exception.getMessage());
+                try {
+                    handleTickerException(ticker, client, exception, authFailureHandled);
+                } catch (Exception e) {
+                    log.warn("Unexpected error handling KiteTicker exception: {}", e.getMessage());
+                }
             }
 
             @Override
             public void onError(KiteException kiteException) {
-                log.warn("KiteTicker KiteException: {}", kiteException.message);
+                log.warn("KiteTicker KiteException: {}", kiteException != null ? kiteException.message : "unknown");
             }
 
             @Override
             public void onError(String error) {
-                log.warn("KiteTicker error: {}", error);
+                log.warn("KiteTicker error: {}", error != null ? error : "unknown");
             }
         });
 
@@ -888,18 +966,164 @@ public class KiteBrokerAdapter implements BrokerAdapter {
         });
 
         this.kiteTicker = ticker;
-        ticker.connect();
+        try {
+            ticker.connect();
+        } catch (Exception e) {
+            log.warn("KiteTicker initial connect failed: {}", e.getMessage());
+            disconnectTickerIfCurrent(ticker);
+        }
     }
 
-    private void disconnectTicker() {
-        KiteTicker existing = this.kiteTicker;
-        if (existing != null) {
-            try {
-                existing.disconnect();
-            } catch (Exception e) {
-                log.debug("Error disconnecting KiteTicker: {}", e.getMessage());
+    void handleTickerException(
+            KiteTicker ticker,
+            KiteConnect client,
+            Exception exception,
+            AtomicBoolean authFailureHandled
+    ) {
+        Optional<Integer> authStatus = extractAuthRejectionStatusCode(exception);
+        if (authStatus.isEmpty()) {
+            log.warn("KiteTicker exception: {}", exception != null ? exception.getMessage() : "unknown");
+            return;
+        }
+
+        // Disable reconnection and tear down this ticker synchronously before KiteTicker schedules retries
+        disconnectTickerIfCurrent(ticker);
+        if (authFailureHandled != null && !authFailureHandled.compareAndSet(false, true)) {
+            return;
+        }
+
+        int statusCode = authStatus.get();
+        log.warn("KiteTicker WebSocket handshake rejected with HTTP {}; stopped ticker reconnection attempts", statusCode);
+        Thread.ofVirtual().name("kite-ticker-auth-check")
+                .start(() -> verifySessionAfterTickerAuthRejection(client, statusCode));
+    }
+
+    void verifySessionAfterTickerAuthRejection(KiteConnect client, int statusCode) {
+        if (client == null || this.kiteConnect != client) {
+            return;
+        }
+        Instant expiry = this.expiresAt;
+        if (expiry != null && !clock.instant().isBefore(expiry)) {
+            handleSessionExpired(
+                    client,
+                    "Kite WebSocket rejected (HTTP " + statusCode + ") after session expiry; please re-authenticate Kite Connect"
+            );
+            return;
+        }
+        try {
+            client.getProfile();
+            String msg = "Kite live ticker disconnected (HTTP " + statusCode
+                    + ") while REST session remains valid; reconnects paused (check active Kite WebSocket connections or re-authenticate)";
+            log.warn(msg);
+            logAudit(AuditSeverity.WARN, "BROKER_AUTH", msg);
+        } catch (TokenException e) {
+            handleSessionExpired(
+                    client,
+                    "Kite access token invalidated (WebSocket HTTP " + statusCode
+                            + "); disconnected live ticker and cleared session — please re-authenticate"
+            );
+        } catch (KiteException e) {
+            if (e.code == 401 || e.code == 403) {
+                handleSessionExpired(
+                        client,
+                        "Kite access token invalidated (WebSocket HTTP " + statusCode
+                                + "); disconnected live ticker and cleared session — please re-authenticate"
+                );
+            } else {
+                log.warn("KiteTicker received HTTP {} and profile verification failed transiently ({}); ticker reconnects remain stopped",
+                        statusCode, e.message);
+                logAudit(AuditSeverity.WARN, "BROKER_AUTH",
+                        "Kite live ticker stopped after HTTP " + statusCode + " handshake error");
             }
+        } catch (Exception e) {
+            log.warn("KiteTicker received HTTP {} and profile verification failed transiently ({}); ticker reconnects remain stopped",
+                    statusCode, e.getMessage());
+            logAudit(AuditSeverity.WARN, "BROKER_AUTH",
+                    "Kite live ticker stopped after HTTP " + statusCode + " handshake error");
+        }
+    }
+
+    static Optional<Integer> extractAuthRejectionStatusCode(Throwable throwable) {
+        Throwable current = throwable;
+        for (int depth = 0; current != null && depth < 8; depth++) {
+            if (current instanceof OpeningHandshakeException ohe) {
+                StatusLine statusLine = ohe.getStatusLine();
+                if (statusLine != null) {
+                    int code = statusLine.getStatusCode();
+                    if (code == 401 || code == 403) {
+                        return Optional.of(code);
+                    }
+                }
+                String msg = ohe.getMessage();
+                if (msg != null) {
+                    if (msg.contains("403 Forbidden")) {
+                        return Optional.of(403);
+                    }
+                    if (msg.contains("401 Unauthorized")) {
+                        return Optional.of(401);
+                    }
+                }
+            }
+            Throwable next = current.getCause();
+            if (next == current) {
+                break;
+            }
+            current = next;
+        }
+        return Optional.empty();
+    }
+
+    private synchronized void disconnectTicker() {
+        KiteTicker existing = this.kiteTicker;
+        this.kiteTicker = null;
+        stopTickerSafely(existing);
+    }
+
+    private synchronized void disconnectTickerIfCurrent(KiteTicker target) {
+        if (target != null && this.kiteTicker == target) {
             this.kiteTicker = null;
+        }
+        stopTickerSafely(target);
+    }
+
+    private void stopTickerSafely(KiteTicker target) {
+        if (target == null) {
+            return;
+        }
+        try {
+            target.setTryReconnection(false);
+        } catch (Exception e) {
+            log.debug("Error disabling KiteTicker reconnection: {}", e.getMessage());
+        }
+        try {
+            target.setOnConnectedListener(null);
+        } catch (Exception e) {
+            log.debug("Error clearing KiteTicker connected listener: {}", e.getMessage());
+        }
+        try {
+            target.setOnDisconnectedListener(null);
+        } catch (Exception e) {
+            log.debug("Error clearing KiteTicker disconnected listener: {}", e.getMessage());
+        }
+        try {
+            target.setOnErrorListener(null);
+        } catch (Exception e) {
+            log.debug("Error clearing KiteTicker error listener: {}", e.getMessage());
+        }
+        try {
+            target.setOnTickerArrivalListener(null);
+        } catch (Exception e) {
+            log.debug("Error clearing KiteTicker arrival listener: {}", e.getMessage());
+        }
+        try {
+            target.setOnOrderUpdateListener(null);
+        } catch (Exception e) {
+            log.debug("Error clearing KiteTicker order update listener: {}", e.getMessage());
+        }
+        try {
+            target.disconnect();
+        } catch (Exception e) {
+            log.debug("Error disconnecting KiteTicker: {}", e.getMessage());
         }
     }
 

@@ -56,6 +56,7 @@ public class RealMtmEngine {
     private final AtomicBoolean dirty = new AtomicBoolean(true);
     private volatile boolean lastFeedHealthy = true;
     private volatile boolean lastMarketOpen = true;
+    private volatile boolean lastKiteConnected = false;
     private volatile String lastFeedIssueKey = "";
 
     public RealMtmEngine(
@@ -326,6 +327,7 @@ public class RealMtmEngine {
 
         boolean healthChanged = currentlyHealthy != lastFeedHealthy;
         boolean marketChanged = marketOpen != lastMarketOpen;
+        boolean kiteConnectedChanged = snapshot.kiteConnected() != lastKiteConnected;
         boolean issueChanged = !issueKey.equals(lastFeedIssueKey);
 
         if (healthChanged) {
@@ -348,8 +350,9 @@ public class RealMtmEngine {
             }
         }
         lastMarketOpen = marketOpen;
+        lastKiteConnected = snapshot.kiteConnected();
         lastFeedIssueKey = issueKey;
-        if (healthChanged || marketChanged || issueChanged) {
+        if (healthChanged || marketChanged || issueChanged || kiteConnectedChanged) {
             dirty.set(true);
         }
     }
